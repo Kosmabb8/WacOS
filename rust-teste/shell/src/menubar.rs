@@ -122,6 +122,21 @@ struct BarState {
     s: ui::Surface,
     hits: Vec<Hit>,
 }
+/// Crossfade and width transition state for menu bar lyrics.
+#[derive(Default)]
+struct LetraAnim {
+    raw: String,
+    cur: String,
+    prev: String,
+    t0: f64,
+    w_cur: f32,
+    w_target: f32,
+    last_at: f64,
+    running: bool,
+}
+const WM_BARLETRA: u32 = WM_APP + 47;
+const LETRA_FADE_MS: f64 = 560.0;
+
 /// o estado (globais g_* do C++), só da thread da interface
 struct St {
     bar: HWND,
@@ -156,6 +171,7 @@ struct St {
     fs_revela: bool,
     revelada: bool,
     last_sig: String,
+    letra: LetraAnim,
     /// modo foto: largura e altura da barra (DIP)
     foto: Option<(f32, f32)>,
 }
@@ -194,6 +210,7 @@ fn s() -> &'static mut St {
         fs_revela: false,
         revelada: false,
         last_sig: String::new(),
+        letra: LetraAnim::default(),
         foto: None,
     })
 }
@@ -1495,36 +1512,52 @@ unsafe fn render_on(rt: &ID2D1RenderTarget, bar: HWND, wd: f32, hd: f32, sc: f32
         txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r, hh), &br);
         r -= w_;
     }
-    // #342: a letra da música à esquerda do relógio (a linha que está tocando, cortada se for longa). Sem faixa ou sem
-    // letra nada ocupa o lugar; barra_letra=0 tira
-    if shell::setting("barra_letra", "1") != "0" {
-        let mut t = ilha::letra_texto();
-        if !t.is_empty() {
-            const MAX_W: f32 = 260.0;
-            if ui::text_width(&tf_n, &t) > MAX_W {
-                let mut corte: Vec<char> = t.chars().collect();
-                while !corte.is_empty() && ui::text_width(&tf_n, &format!("{}…", corte.iter().collect::<String>())) > MAX_W {
-                    corte.pop();
+    // #342: a letra da música à esquerda do relógio — transição suave (crossfade + largura amortecida)
+    if shell::setting("barra_letra", "1") != "0" || s().letra.w_cur > 0.5 {
+        sync_letra_anim(&tf_n, padd);
+        let la = &s().letra;
+        let w_ = la.w_cur;
+        if w_ > 1.0 && r - w_ > lim_d {
+            let slot = rf(r - w_, 0.0, r, hh);
+            add(slot, Kind::Letra, 0);
+            let p = if la.t0 > 0.0 { ((crate::anim::now() - la.t0) / LETRA_FADE_MS).clamp(0.0, 1.0) as f32 } else { 1.0 };
+            let e = p * p * (3.0 - 2.0 * p);
+            let base = fg_or_lit();
+            let prev = la.prev.clone();
+            let cur = la.cur.clone();
+            rt.PushAxisAlignedClip(&slot, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if !prev.is_empty() && e < 0.995 {
+                let a_prev = base.a * (1.0 - e).powf(1.25) * 0.88;
+                if a_prev > 0.01 {
+                    let dy = -3.0 * e;
+                    br.SetColor(&col(base.r, base.g, base.b, a_prev));
+                    txt(rt, &prev, &tf_n, rf(r - w_ + padd, dy, r - padd, hh + dy), &br);
                 }
-                t = format!("{}…", corte.iter().collect::<String>());
             }
-            let w_ = ui::text_width(&tf_n, &t).min(MAX_W) + 2.0 * padd;
-            if r - w_ > lim_d {
-                add(rf(r - w_, 0.0, r, hh), Kind::Letra, 0);
-                br.SetColor(&fg_or_lit());
-                txt(rt, &t, &tf_n, rf(r - w_ + padd, 0.0, r - padd, hh), &br);
-                r -= w_;
+            if !cur.is_empty() {
+                let a_cur = base.a * e.powf(1.15) * 0.88;
+                if a_cur > 0.01 {
+                    let dy = 3.0 * (1.0 - e);
+                    br.SetColor(&col(base.r, base.g, base.b, a_cur));
+                    txt(rt, &cur, &tf_n, rf(r - w_ + padd, dy, r - padd, hh + dy), &br);
+                }
             }
+            rt.PopAxisAlignedClip();
+            r -= w_;
         }
     }
-    // microfone/câmera em uso (issue #8): a bolinha laranja (microfone) ou verde (câmera) no vão antes da data/hora
+    // microfone/câmera em uso (issue #8): a bolinha laranja (microfone) ou verde (câmera) com respiro próprio
     if shell::setting("barra_privacidade", "1") != "0" {
         let pv = ilha::privacidade();
         if pv != 0 {
-            let antes = br.GetColor();
-            br.SetColor(&if pv & 2 != 0 { col(0.20, 0.78, 0.35, 1.0) } else { col(1.0, 0.58, 0.0, 1.0) });
-            rt.FillEllipse(&ell(pt(r, hh / 2.0), 3.0, 3.0), &br);
-            br.SetColor(&antes);
+            let dot_w = 12.0;
+            if r - dot_w > lim_d {
+                let antes = br.GetColor();
+                br.SetColor(&if pv & 2 != 0 { col(0.20, 0.78, 0.35, 1.0) } else { col(1.0, 0.58, 0.0, 1.0) });
+                rt.FillEllipse(&ell(pt(r - dot_w / 2.0, hh / 2.0), 3.0, 3.0), &br);
+                br.SetColor(&antes);
+                r -= dot_w;
+            }
         }
     }
     // a Siri entre o relógio e a Central de Controle (só com um serviço escolhido; barra_siri=0 tira)
@@ -2441,9 +2474,68 @@ pub fn render_all() {
     s().cur = keep;
 }
 /// redesenha só quando algo visível mudou
+fn sync_letra_anim(tf_n: &IDWriteTextFormat, padd: f32) {
+    let raw = if shell::setting("barra_letra", "1") != "0" { ilha::letra_texto() } else { String::new() };
+    if raw == s().letra.raw {
+        return;
+    }
+    const MAX_W: f32 = 260.0;
+    let mut fmt = raw.clone();
+    if !fmt.is_empty() && ui::text_width(tf_n, &fmt) > MAX_W {
+        let mut corte: Vec<char> = fmt.chars().collect();
+        while !corte.is_empty() && ui::text_width(tf_n, &format!("{}…", corte.iter().collect::<String>())) > MAX_W {
+            corte.pop();
+        }
+        fmt = format!("{}…", corte.iter().collect::<String>());
+    }
+    let w_target = if fmt.is_empty() { 0.0 } else { ui::text_width(tf_n, &fmt).min(MAX_W) + 2.0 * padd };
+    let now = crate::anim::now();
+    let la = &mut s().letra;
+    la.prev = std::mem::take(&mut la.cur);
+    la.raw = raw;
+    la.cur = fmt;
+    la.w_target = w_target;
+    la.t0 = now;
+    la.last_at = now;
+    if crate::anim::reduce_motion() || s().foto.is_some() {
+        la.w_cur = la.w_target;
+        la.prev.clear();
+        la.running = false;
+        return;
+    }
+    if !la.running && !s().bar.0.is_null() {
+        la.running = true;
+        ui::frame_clock(s().bar, WM_BARLETRA, true);
+    }
+}
+fn step_letra_anim() {
+    let now = crate::anim::now();
+    let la = &mut s().letra;
+    if !la.running {
+        return;
+    }
+    let dt = if la.last_at > 0.0 { ((now - la.last_at) / 1000.0).clamp(0.001, 0.05) as f32 } else { 0.016 };
+    la.last_at = now;
+    let k = 1.0 - (-dt / 0.16).exp();
+    la.w_cur += (la.w_target - la.w_cur) * k;
+    let done_fade = now - la.t0 >= LETRA_FADE_MS;
+    let done_w = (la.w_cur - la.w_target).abs() < 0.35;
+    if done_fade && done_w {
+        la.w_cur = la.w_target;
+        la.prev.clear();
+        la.running = false;
+        if !s().bar.0.is_null() {
+            ui::frame_clock(s().bar, WM_BARLETRA, false);
+        }
+    }
+    render_all();
+}
 fn render_if_changed() {
+    if let Some(tf) = s().tf.clone() {
+        sync_letra_anim(&tf, 9.0);
+    }
     let st = &s().st;
-    let mut sig = format!("{}|{}|{}|{}", s().app_name, clock_text(), ui::dark() as i32, s().titles.join(""));
+    let mut sig = format!("{}|{}|{}|{}|{}", s().app_name, clock_text(), ui::dark() as i32, s().titles.join(""), s().letra.raw);
     sig += &format!("|{}{}{}{}{}{}{}{}|{}|{}|{}|{}", st.wlan as i32, st.wifi_on as i32, st.wired as i32, st.batt as i32, st.charging as i32, st.bt as i32, st.sound as i32, st.muted as i32, st.pct, (st.vol * 3.0).round(), st.hkl, st.phones as i32);
     for t in tray::icons() {
         sig += &format!("|{}{}{}", t.icon.0 as isize, t.hidden as i32, is_shown(&t) as i32);
@@ -2784,6 +2876,11 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
         WM_BARSTATUS => {
             pega_status();
             update();
+            return LRESULT(0);
+        }
+        WM_BARLETRA => {
+            ui::frame_ack(h, WM_BARLETRA);
+            step_letra_anim();
             return LRESULT(0);
         }
         WM_SETTINGCHANGE => {
