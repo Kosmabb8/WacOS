@@ -95,6 +95,8 @@ const TM_CONT: usize = 145;
 const TM_PALAVRA: usize = 146;
 /// a pessoa falou por cima da resposta (voz::vigia_interrupcao): a Ilha já se calou e a gravação segue
 const WM_IL_INTERROMPE: u32 = WM_APP + 31;
+/// letra carregada ou estado mudou na thread de busca (letra.rs)
+const WM_IL_LETRA: u32 = WM_APP + 32;
 static SEM_OUVIR: AtomicBool = AtomicBool::new(false);
 /// a ligação acaba quando a resposta que está tocando terminar (o "Até mais!" ou a confirmação do @end)
 static LIGA_FIM: AtomicBool = AtomicBool::new(false);
@@ -197,7 +199,7 @@ enum Theme {
 }
 // medidas em pt
 const WMAX0: f32 = 470.0;
-const HMAX0: f32 = 210.0;
+const HMAX0: f32 = 320.0;
 /// o painel do assistente (a ilha aberta "grande", do tamanho do app do vídeo): desenhado em 660 x 400 pt e ampliado 1,35x
 const PANEL_Z: f32 = 1.35;
 const PANEL_W0: f32 = 660.0;
@@ -366,6 +368,7 @@ enum HitId {
     CcBrilho,
     CcVolume,
     CcMudo,
+    LetraLinha,
 }
 #[derive(Clone, Copy)]
 struct Hit {
@@ -408,6 +411,7 @@ struct S {
     s: ui::GpuSurface,
     on: bool,
     letra_on: bool,
+    letra_sync: bool,
     letra_t: String,
     letra_a: String,
     notes_on: bool,
@@ -431,6 +435,8 @@ struct S {
     rt: Spr,
     rb: Spr,
     a: Spr,
+    letra_open: Spr,
+    letra_last_h: f32,
     running: bool,
     rgn: RECT,
     fonts: Option<Fonts>,
@@ -504,6 +510,7 @@ fn s() -> &'static mut S {
         s: ui::GpuSurface::default(),
         on: false,
         letra_on: false,
+        letra_sync: false,
         letra_t: String::new(),
         letra_a: String::new(),
         notes_on: true,
@@ -527,6 +534,8 @@ fn s() -> &'static mut S {
         rt: Spr::default(),
         rb: Spr::default(),
         a: Spr::default(),
+        letra_open: Spr::default(),
+        letra_last_h: 116.0,
         running: false,
         rgn: RECT::default(),
         fonts: None,
@@ -903,7 +912,8 @@ fn media_thread() {
                 ret.logo = false;
                 g = MCV.wait_timeout_while(g, std::time::Duration::from_millis(700), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap().0;
             } else if playing {
-                g = MCV.wait_while(g, |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap();
+                // Re-sync SMTC timeline every 1.5 s while playing so lyrics stay locked to Spotify's clock
+                g = MCV.wait_timeout_while(g, std::time::Duration::from_millis(1500), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap().0;
             } else {
                 // nada tocando: olha de novo a cada 2 s (outro app pode ter começado sem virar a sessão "atual")
                 let (g2, to) = MCV.wait_timeout_while(g, std::time::Duration::from_secs(2), |m| !m.as_ref().is_some_and(|m| m.wake)).unwrap();
@@ -1659,7 +1669,7 @@ fn size_of(m: Mode) -> Size {
                 Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 0.0, 6.0),
                 Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 0.0, 6.0),
                 Mode::Peek => sz(320.0, h + 50.0, 0.0, 10.0),
-                Mode::Open => sz(OPEN_W, h + BODY_H + letra_h(), 0.0, 10.0),
+                Mode::Open => sz(open_w(), h + BODY_H + letra_h(), 0.0, 10.0),
                 Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 0.0, 4.0),
             };
         }
@@ -1668,7 +1678,7 @@ fn size_of(m: Mode) -> Size {
             Mode::Media | Mode::Timer => sz(NOTCH_W + 2.0 * WING_ACT + pv, h, 6.0, 9.0),
             Mode::Hud => sz(NOTCH_W + 2.0 * WING_HUD, h, 6.0, 9.0),
             Mode::Peek => sz(320.0 + 24.0, h + 50.0, 12.0, 20.0),
-            Mode::Open => sz(OPEN_W + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
+            Mode::Open => sz(open_w() + 38.0, h + BODY_H + letra_h(), 19.0, 24.0), // com as orelhas (19 em cima, 24 embaixo)
             Mode::Hidden | Mode::Ia => sz(NOTCH_W * 0.7, h * 0.5, 4.0, 6.0),
         };
     }
@@ -1685,7 +1695,7 @@ fn size_of(m: Mode) -> Size {
             } else {
                 24.0
             };
-            sz(OPEN_W, 28.0 + BODY_H + letra_h(), r, r)
+            sz(open_w(), 28.0 + BODY_H + letra_h(), r, r)
         }
         Mode::Hidden | Mode::Ia => sz(90.0, 14.0, 7.0, 7.0),
     }
@@ -1696,10 +1706,19 @@ fn update_timers() {
         return;
     }
     unsafe {
-        let eq = st.shown && st.m.has && (st.mode == Mode::Media || (st.mode == Mode::Open && (st.tab == TAB_HOME || (ia().grande && st.tab == TAB_IA && ia().sub == SUB_INICIO)))) && (st.m.playing || st.bars.iter().any(|b| (b - 0.18).abs() > 0.01));
-        // issue #490: na bateria, 10 quadros por segundo; com a tela apagada, parado (energia_mudou religa)
+        let letra_ativa = st.letra_on && st.letra_sync && st.m.has && st.mode == Mode::Open && st.tab == TAB_HOME;
+        let letra_anim = letra_ativa && (st.m.playing || crate::letra::estado() == crate::letra::EstadoLetra::Carregando);
+        let eq = !st.running && st.shown && st.m.has && (st.mode == Mode::Media || (st.mode == Mode::Open && (st.tab == TAB_HOME || (ia().grande && st.tab == TAB_IA && ia().sub == SUB_INICIO)))) && (st.m.playing || letra_anim || st.bars.iter().any(|b| (b - 0.18).abs() > 0.01));
+        // issue #490: na bateria, 10-15 quadros por segundo; com a letra sincronizada aberta, 60 q/s suaves
         if eq && !crate::leve::tela_apagada() {
-            SetTimer(st.wnd, TM_EQ, if crate::leve::economia() { 100 } else { 33 }, None);
+            let ms = if crate::leve::economia() {
+                if letra_anim { 66 } else { 100 }
+            } else if letra_anim {
+                16
+            } else {
+                33
+            };
+            SetTimer(st.wnd, TM_EQ, ms, None);
         } else {
             let _ = KillTimer(st.wnd, TM_EQ);
         }
@@ -1820,8 +1839,16 @@ fn update() {
     }
     let z = size_of(m);
     let a = if m == Mode::Hidden { 0.0 } else { 1.0 };
-    let retarget = z.w != st.w.t || z.h != st.h.t || z.rt != st.rt.t || z.rb != st.rb.t || a != st.a.t;
-    (st.w.t, st.h.t, st.rt.t, st.rb.t, st.a.t) = (z.w, z.h, z.rt, z.rb, a);
+    let lh_now = letra_h();
+    if lh_now > 0.0 {
+        st.letra_last_h = lh_now;
+    }
+    let lo_t = if lh_now > 0.0 { 1.0 } else { 0.0 };
+    let retarget = z.w != st.w.t || z.h != st.h.t || z.rt != st.rt.t || z.rb != st.rb.t || a != st.a.t || lo_t != st.letra_open.t;
+    if m == Mode::Open && st.mode == Mode::Open && retarget && st.shown {
+        st.spring_kind = if z.h > st.h.x + 1.0 || lo_t > st.letra_open.x { 1 } else { 2 };
+    }
+    (st.w.t, st.h.t, st.rt.t, st.rb.t, st.a.t, st.letra_open.t) = (z.w, z.h, z.rt, z.rb, a, lo_t);
     if m != Mode::Hidden && !st.shown {
         // vem do nada: nasce menor e transparente e cresce com a mola
         let z0 = size_of(Mode::Hidden);
@@ -1830,6 +1857,7 @@ fn update() {
         st.rt = Spr { x: z0.rt, v: 0.0, t: z.rt };
         st.rb = Spr { x: z0.rb, v: 0.0, t: z.rb };
         st.a = Spr { x: 0.0, v: 0.0, t: 1.0 };
+        st.letra_open = Spr { x: lo_t, v: 0.0, t: lo_t };
         st.prev = Mode::Hidden;
         place();
         st.shown = true;
@@ -2804,7 +2832,7 @@ fn add_hit(id: HitId, r: RectF, arg: i32) {
 }
 fn hover(id: HitId, arg: i32) -> bool {
     let st = s();
-    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo))
+    st.hover_hit == id && (st.hover_arg == arg || !matches!(id, HitId::Clip | HitId::Shelf | HitId::Tab | HitId::Preset | HitId::IaSub | HitId::IaItem | HitId::Painel | HitId::MCor | HitId::MOlhos | HitId::MAcess | HitId::MHumor | HitId::MTipo | HitId::Sugestao | HitId::Roda | HitId::TRecente | HitId::Tarefa | HitId::Quick | HitId::ChatMsg | HitId::AjToggle | HitId::AjPagina | HitId::AjCc | HitId::AjSlider | HitId::ConvItem | HitId::ConvApaga | HitId::IaMenu | HitId::VzSo | HitId::VzLinguaItem | HitId::VzPlay | HitId::VzApaga | HitId::VzAcao | HitId::VzLinha | HitId::ChatOuvir | HitId::TemaIlha | HitId::VzPagina | HitId::GuiaPonto | HitId::Fonte | HitId::AjOuvir | HitId::AjWModelo | HitId::LetraLinha))
 }
 fn layer_op(dc: &ID2D1DeviceContext, op: f32, mask: Option<ID2D1Geometry>, opb: Option<ID2D1Brush>, bounds: RectF) {
     let lp = D2D1_LAYER_PARAMETERS1 { contentBounds: bounds, geometricMask: std::mem::ManuallyDrop::new(mask), maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, maskTransform: mat::ident(), opacity: op, opacityBrush: std::mem::ManuallyDrop::new(opb), layerOptions: D2D1_LAYER_OPTIONS1_NONE };
@@ -2855,8 +2883,14 @@ unsafe fn draw_priv_dot(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: R
 }
 /// caixa do conteúdo: tamanho final do modo, centrada no topo da janela
 fn box_of(m: Mode) -> RectF {
+    let st = s();
     let z = size_of(m);
     let top = top_off();
+    if m == Mode::Open && st.mode == Mode::Open && st.prev == Mode::Open && !ia().grande {
+        let base_w = if notch() && st.theme != Theme::Leopard { OPEN_W + 38.0 } else { OPEN_W };
+        let w = st.w.x.max(base_w);
+        return rf((wmax() - w) / 2.0, top, (wmax() + w) / 2.0, top + z.h);
+    }
     rf((wmax() - z.w) / 2.0, top, (wmax() + z.w) / 2.0, top + z.h)
 }
 fn theme_now() -> Theme {
@@ -3046,28 +3080,64 @@ unsafe fn draw_home(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush, b: RectF
     }
     let (cy, cx) = (y0 + 82.0, (b.left + b.right) / 2.0);
     let ink = if has { WHITE } else { GRAY2 };
-    if letra_h() > 0.0 {
-        // #342: a linha da letra embaixo dos botões (na introdução já mostra a primeira frase)
+    let lo = st.letra_open.x.clamp(0.0, 1.0);
+    let lh = if letra_h() > 0.0 { letra_h() } else { st.letra_last_h };
+    if lo > 0.01 && lh > 0.0 && has {
         let lc = if st.theme == Theme::Leopard { accent() } else { WHITE };
-        text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l + 4.0, cy + 9.0, r - 4.0, cy + 29.0), D2D1_COLOR_F { a: 0.86, ..lc });
+        let e = lo * lo * (3.0 - 2.0 * lo);
+        if st.letra_sync {
+            // Keep a steady full-height lyrics box so lines don't re-center while revealing
+            let lr_top = cy + 16.0;
+            let lr_box = rf(b.left + 8.0, lr_top, b.right - 8.0, lr_top + lh - 2.0);
+            let mut old_l = Default::default();
+            if e < 0.995 {
+                dc.GetTransform(&mut old_l);
+                let sc_l = 0.94 + 0.06 * e;
+                let pivot = pt((lr_box.left + lr_box.right) / 2.0, lr_box.top);
+                dc.SetTransform(&mat::mul(&mat::mul(&mat::scale(sc_l, sc_l, pivot.x, pivot.y), &mat::trans(0.0, -(1.0 - e) * 16.0)), &old_l));
+                layer_op(dc, e, None, None, INF);
+            }
+            crate::ilha_letra::draw(dc, br, lr_box, pos, st.m.tint, false, lc);
+            if e < 0.995 {
+                dc.PopLayer();
+                dc.SetTransform(&old_l);
+            }
+            if st.letra_on && lo > 0.5 {
+                for (hr, idx) in crate::ilha_letra::hits_visiveis() {
+                    add_hit(HitId::LetraLinha, hr, idx as i32);
+                }
+            }
+        } else {
+            text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l + 4.0, cy + 9.0, r - 4.0, cy + 29.0), D2D1_COLOR_F { a: 0.86 * e, ..lc });
+        }
     }
+    let has_tint = has && st.m.tint.a > 0.1;
+    let lyrics_ac = if st.theme == Theme::Sequoia {
+        if has_tint { st.m.tint } else { WHITE }
+    } else {
+        accent()
+    };
     for (id, x) in [(HitId::Shuf, cx - 100.0), (HitId::Prev, cx - 50.0), (HitId::Play, cx), (HitId::Next, cx + 50.0), (HitId::Out, cx + 100.0)] {
         let k = if id == HitId::Play { 32.0 } else { 28.0 };
         let rr_ = around(x, cy, k, k);
-        let live = has || id == HitId::Out;
-        if live && (hover(id, 0) || st.press_hit == id) {
+        let live = has || id == HitId::Out || id == HitId::Shuf;
+        if id == HitId::Shuf && st.letra_on {
+            let pill_a = if has {
+                if hover(id, 0) { 0.26 } else { 0.16 }
+            } else if hover(id, 0) {
+                0.16
+            } else {
+                0.10
+            };
+            br.SetColor(&tinta(&col(lyrics_ac.r, lyrics_ac.g, lyrics_ac.b, pill_a)));
+            dc.FillRoundedRectangle(&comum::rr(rr_, k / 2.0, k / 2.0), br);
+        } else if live && (hover(id, 0) || st.press_hit == id) {
             chip(dc, br, rr_, k / 2.0, if st.press_hit == id { 2.0 } else { 1.0 });
         }
         match id {
             HitId::Shuf => {
-                // #342: no lugar do "aleatório" (vários apps não deixam trocar o modo por fora), o botão da letra,
-                // aceso quando a letra desta faixa está carregada
-                let c = if has && st.letra_on && crate::letra::tem() {
-                    if st.theme == Theme::Sequoia {
-                        st.m.tint
-                    } else {
-                        accent()
-                    }
+                let c = if st.letra_on {
+                    if has { lyrics_ac } else { GRAY }
                 } else if has {
                     WHITE
                 } else {
@@ -5449,9 +5519,14 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
     let cx = (l + r) / 2.0 - 30.0;
     let ink = if has { WHITE } else { GRAY2 };
     let lr_ = around(l + 16.0, cy, 32.0, 32.0);
-    br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover(HitId::Shuf, 0) { 0.14 } else { 0.08 })));
+    let tc_vis = if has && tc.a > 0.1 { tc } else { GRAY };
+    if st.letra_on {
+        br.SetColor(&tinta(&col(tc_vis.r, tc_vis.g, tc_vis.b, if hover(HitId::Shuf, 0) { 0.30 } else { 0.20 })));
+    } else {
+        br.SetColor(&tinta(&col(1.0, 1.0, 1.0, if hover(HitId::Shuf, 0) { 0.14 } else { 0.08 })));
+    }
     dc.FillEllipse(&ell(pt(l + 16.0, cy), 16.0, 16.0), br);
-    sym(dc, br, "captions.bubble.fill", around(l + 16.0, cy, 14.0, 13.0), if has && st.letra_on && crate::letra::tem() { tc } else { clarear(tc, 0.85) });
+    sym(dc, br, "captions.bubble.fill", around(l + 16.0, cy, 14.0, 13.0), if st.letra_on { tc_vis } else if has { clarear(tc_vis, 0.85) } else { GRAY2 });
     if has {
         add_hit(HitId::Shuf, lr_, 0);
     }
@@ -5524,13 +5599,26 @@ unsafe fn draw_musica_grande(dc: &ID2D1DeviceContext, br: &ID2D1SolidColorBrush,
         dc.FillEllipse(&ell(pt(kx, cy), kr, kr), br);
         add_hit(HitId::AppVol, rf(vr.left - 6.0, cy - 11.0, vr.right + 6.0, cy + 11.0), 0);
     }
-    // a letra (se ligada) e o visualizador embaixo
-    let mut vt = cy + 32.0;
-    if has && letra_h() > 0.0 {
-        text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt, r, vt + 18.0), col(1.0, 1.0, 1.0, 0.86));
-        vt += 20.0;
+    // Lyrics (when enabled) + visualizer underneath
+    let mut vt = cy + 30.0;
+    if has && st.letra_on && st.letra_sync {
+        let avail = (ca.bottom - vt).max(40.0);
+        let viz_h = if avail > 110.0 { 26.0 } else { 0.0 };
+        let lbox = rf(l, vt, r, ca.bottom - viz_h);
+        crate::ilha_letra::draw(dc, br, lbox, pos, tc, true, tinta(&WHITE));
+        for (hr, idx) in crate::ilha_letra::hits_visiveis() {
+            add_hit(HitId::LetraLinha, hr, idx as i32);
+        }
+        if viz_h > 0.0 {
+            draw_visualizer(dc, br, rf(l, ca.bottom - viz_h + 4.0, r, ca.bottom));
+        }
+    } else {
+        if has && letra_h() > 0.0 {
+            text(dc, br, &crate::letra::texto(pos), &f.sub_c, rf(l, vt + 2.0, r, vt + 20.0), col(1.0, 1.0, 1.0, 0.86));
+            vt += 20.0;
+        }
+        draw_visualizer(dc, br, rf(l, vt + 2.0, r, ca.bottom));
     }
-    draw_visualizer(dc, br, rf(l, vt, r, ca.bottom));
 }
 
 
@@ -6651,6 +6739,7 @@ fn frame() {
     let (mut resp, mut damp) = match st.spring_kind {
         1 => (0.5, 0.64),
         2 => (0.42, 0.86),
+        3 => (0.34, 0.92),
         _ => (0.36, 0.72),
     };
     if st.theme == Theme::Leopard {
@@ -6667,6 +6756,7 @@ fn frame() {
     moving |= st.rt.step(dt, resp, damp, 0.05);
     moving |= st.rb.step(dt, resp, damp, 0.05);
     moving |= st.a.step(dt, 0.25, 1.0, 0.004);
+    moving |= st.letra_open.step(dt, 0.44, 0.76, 0.004);
     moving |= now - st.mode_at < if ia().grande { 900.0 } else { 320.0 } || now - st.tab_at < if ia().grande { 900.0 } else { 230.0 };
     moving |= st.mode == Mode::Peek && st.peek.ola && now - st.mode_at < 1500.0;
     if matches!(st.mode, Mode::Open | Mode::Media) {
@@ -6736,8 +6826,8 @@ fn set_tab(t: usize) {
     st.tab_dir = if t > st.tab { 1.0 } else { -1.0 };
     st.tab = t;
     st.tab_at = anim::now();
+    update();
     start_frames();
-    update_timers();
 }
 fn click_hit(h: Hit, p: Ponto) {
     let st = s();
@@ -6770,12 +6860,24 @@ fn click_hit(h: Hit, p: Ponto) {
             }
         }
         HitId::Play => {
+            let now = anim::now();
+            if st.m.playing {
+                st.m.pos = (st.m.pos + (now - st.m.at) / 1000.0).clamp(0.0, st.m.len.max(0.0));
+            }
+            st.m.at = now;
             st.m.playing = !st.m.playing; // já mostra o novo estado; o evento confirma
             media_cmd(1, 0.0);
         }
         HitId::Next => media_cmd(2, 0.0),
         HitId::Prev => media_cmd(3, 0.0),
         HitId::Shuf => letra_toggle(), // #342: liga/desliga a letra na ilha e na barra
+        HitId::LetraLinha => {
+            if let Some(t) = crate::ilha_letra::tempo_linha_hit(h.arg.max(0) as usize) {
+                st.m.pos = t;
+                st.m.at = anim::now();
+                media_cmd(5, t);
+            }
+        }
         HitId::Out => {
             close();
             match menubar::sound_icon() {
@@ -7138,6 +7240,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
             }
             return LRESULT(0);
         }
+        WM_IL_LETRA => {
+            if st.mode == Mode::Open {
+                st.prev = Mode::Open;
+            }
+            update();
+            menubar::update();
+            if !st.running && st.shown {
+                paint();
+            }
+            return LRESULT(0);
+        }
         WM_IL_PALAVRA => {
             // (02/12/2026) com o Whisper, o que veio junto com o nome ("Jarvis, como está o tempo?") já é a pergunta
             let pergunta = if wp.0 == 1 && l.0 != 0 { Some(*Box::from_raw(l.0 as *mut String)) } else { None };
@@ -7314,6 +7427,15 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, l: LPARAM) -> LRESU
                 }
                 TM_EQ => {
                     step_bars();
+                    if st.letra_on && st.m.has && crate::letra::tem() {
+                        static ULTIMA_MB: Global<String> = Global::new(String::new());
+                        let cur = letra_texto();
+                        let u = ULTIMA_MB.get();
+                        if *u != cur {
+                            *u = cur;
+                            menubar::update();
+                        }
+                    }
                     if !st.running {
                         paint();
                     }
@@ -8001,13 +8123,14 @@ pub fn reload() {
     let was = st.on;
     st.on = shell::setting("ilha", "0") == "1";
     vidro().on = shell::setting("ilha_vidro", "0") == "1"; // issue #468
-    if vidro().on {
-        if let Ok(hi) = unsafe { comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None) } {
-            vidro_cria(hi.into());
-        }
-    }
     vidro_segue();
     st.letra_on = shell::setting("ilha_letra", "0") == "1"; // desligada até a pessoa pedir (a busca usa a internet)
+    st.letra_sync = shell::setting("ilha_letra_sincronizada", "0") == "1";
+    if st.letra_on && st.m.has && (st.m.title != st.letra_t || st.m.artist != st.letra_a) {
+        st.letra_t = st.m.title.clone();
+        st.letra_a = st.m.artist.clone();
+        crate::letra::pedir(&st.m.title, &st.m.artist, if st.m.len > 1.0 { st.m.len } else { 0.0 });
+    }
     {
         // a IA (desligada por padrão; precisa de um serviço escolhido em Apple Intelligence e Siri)
         let a = ia();
@@ -8181,11 +8304,19 @@ fn apply_full(on: bool) {
             let _ = KillTimer(st.wnd, TM_EQ);
             let _ = KillTimer(st.wnd, TM_HOVER);
             let _ = KillTimer(st.wnd, TM_LEAVE);
+            let _ = KillTimer(st.wnd, TM_PEEK);
+            let _ = KillTimer(st.wnd, TM_HUD);
+            let _ = KillTimer(st.wnd, TM_SAIDA);
+            let _ = KillTimer(st.wnd, TM_FORA);
+            let _ = KillTimer(st.wnd, TM_ARRASTO);
             if st.running {
                 st.running = false;
                 ui::frame_clock(st.wnd, WM_IL_FRAME, false);
             }
             let _ = ShowWindow(st.wnd, SW_HIDE);
+            if !st.faixa.0.is_null() {
+                let _ = ShowWindow(st.faixa, SW_HIDE);
+            }
         }
         st.shown = false;
         st.rgn = RECT::default();
@@ -8305,16 +8436,38 @@ pub fn assistente_texto(t: &str) {
     }
 }
 /// #342: a letra — o botão da ilha e o item da barra de menus usam estes
+fn open_w() -> f32 {
+    if letra_h() > 40.0 {
+        OPEN_W + 68.0
+    } else {
+        OPEN_W
+    }
+}
 fn letra_h() -> f32 {
     let st = s();
-    if st.letra_on && st.m.has && crate::letra::tem() { 24.0 } else { 0.0 }
+    if !st.letra_on || !st.m.has || st.tab != TAB_HOME {
+        return 0.0;
+    }
+    if !st.letra_sync {
+        return if crate::letra::tem() { 24.0 } else { 0.0 };
+    }
+    if crate::letra::tem() || crate::letra::estado() == crate::letra::EstadoLetra::Carregando {
+        116.0
+    } else {
+        28.0
+    }
+}
+/// chamado pela thread de busca em letra.rs quando o carregamento começa ou termina
+pub fn letra_mudou() {
+    post(WM_IL_LETRA, 0, 0);
 }
 pub fn letra_toggle() {
     let st = s();
+    if st.mode == Mode::Open {
+        st.prev = Mode::Open;
+    }
     st.letra_on = !st.letra_on;
     shell::set_setting("ilha_letra", if st.letra_on { "1" } else { "0" });
-    st.letra_t.clear(); // ligada agora: procura a letra da música que já está tocando
-    st.letra_a.clear();
     if st.letra_on && st.m.has {
         st.letra_t = st.m.title.clone();
         st.letra_a = st.m.artist.clone();

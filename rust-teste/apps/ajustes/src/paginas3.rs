@@ -1239,6 +1239,16 @@ pub fn experimental() -> Page {
         "Tira a versão e a compilação do Windows do Sobre. Reabra a janela \"Sobre Este Mac\" para ver a mudança.",
     );
     p.groups.push(g(vec![shell_win, sem_win], "Sistema", ""));
+    let mut letra_sync = flag1(
+        &tr_pick("Letras sincronizadas por palavra na Ilha", "Word-synced animated lyrics in Dynamic Island"),
+        "ilha_letra_sincronizada",
+        "0",
+    );
+    letra_sync.detail = tr_pick(
+        "Usa letras sincronizadas por palavra (LyricsPlus / LRCLIB) com animação e clique para pular na Ilha Dinâmica; volta para linhas simples se não houver.",
+        "Fetches word-timed lyrics (LyricsPlus / LRCLIB) with animated scrolling and click-to-seek in Dynamic Island; falls back to line sync if unavailable.",
+    );
+    p.groups.push(g(vec![letra_sync], &tr_pick("Ilha Dinâmica", "Dynamic Island"), ""));
     // build-63: a tela de bloqueio e de login do Mac (AuthUX), EXPERIMENTAL e desligada por padrão. Só aparece com a pasta
     // tools\authux do pacote; ligar roda o instalar.ps1 dela como administrador (com as proteções do AuthUX), desligar o
     // desinstalar.ps1, que devolve a tela do Windows

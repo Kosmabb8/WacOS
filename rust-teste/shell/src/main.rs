@@ -22,6 +22,7 @@ mod foto;
 mod fotojanela;
 mod genio;
 mod ilha;
+mod ilha_letra;
 mod espectro; // o espectro da música para o visualizador da Ilha
 mod spotify; // o volume do próprio Spotify pelo painel da Ilha (UI Automation)
 mod assistente;
