@@ -1386,6 +1386,9 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
     // maximizada por cima da barra/do Dock (issue #24)
     if ev == EVENT_OBJECT_LOCATIONCHANGE && obj == OBJID_WINDOW.0 && !h.0.is_null() && GetAncestor(h, GA_ROOT) == h {
         limites::maximizada(h);
+        if apps::window_monitor_changed(h) {
+            changed();
+        }
     }
     if ev == EVENT_OBJECT_LOCATIONCHANGE && (obj != OBJID_WINDOW.0 || (h != GetForegroundWindow() && h.0 as isize != FS_JANELA.load(Ordering::Relaxed))) {
         return;

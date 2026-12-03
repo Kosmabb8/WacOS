@@ -1239,6 +1239,16 @@ pub fn experimental() -> Page {
         "Tira a versão e a compilação do Windows do Sobre. Reabra a janela \"Sobre Este Mac\" para ver a mudança.",
     );
     p.groups.push(g(vec![shell_win, sem_win], "Sistema", ""));
+    let mut dock_split = flag1(
+        &tr_pick("Separar aplicativos do Dock por monitor", "Split Dock apps per monitor"),
+        "dock_apps_monitor",
+        "0",
+    );
+    dock_split.detail = tr_pick(
+        "Mostra em cada Dock apenas as janelas abertas naquele monitor (requer Monitor do Dock = Todos os monitores).",
+        "Shows on each Dock only the windows open on that monitor (requires Dock monitor = All displays).",
+    );
+    p.groups.push(g(vec![dock_split], &tr_pick("Dock", "Dock"), ""));
     // build-63: a tela de bloqueio e de login do Mac (AuthUX), EXPERIMENTAL e desligada por padrão. Só aparece com a pasta
     // tools\authux do pacote; ligar roda o instalar.ps1 dela como administrador (com as proteções do AuthUX), desligar o
     // desinstalar.ps1, que devolve a tela do Windows

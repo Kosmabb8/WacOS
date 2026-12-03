@@ -146,7 +146,12 @@ fn atualiza_previa(hv: i32) {
         crate::previa::solta();
         return;
     }
-    let wins: Vec<(HWND, String)> = apps::list().get(it.app as usize).map(|a| a.wins.iter().map(|w| (w.hwnd, w.title.clone())).collect()).unwrap_or_default();
+    let split = split_per_monitor();
+    let my_mon = dock_mon().0 as isize;
+    let wins: Vec<(HWND, String)> = apps::list()
+        .get(it.app as usize)
+        .map(|a| a.wins.iter().filter(|w| !split || w.monitor == my_mon).map(|w| (w.hwnd, w.title.clone())).collect())
+        .unwrap_or_default();
     // centrada no ícone como está agora (ampliado e deslocado pela ampliação), logo acima dele
     let topo = st.bg.top + pad_top() + st.tile - it.size.max(st.tile);
     crate::previa::quer(wins, to_screen(it.cx, topo - 4.0), pos(), sc());
@@ -707,11 +712,46 @@ fn fit_tile() {
         d().tile = (w / units).max(16.0);
     }
 }
+/// Per-monitor Dock split (dock_monitor=todos + dock_apps_monitor=1).
+fn split_per_monitor() -> bool {
+    shell::setting("dock_monitor", "") == "todos" && shell::setting("dock_apps_monitor", "0") == "1"
+}
+fn split_secondary() -> bool {
+    split_per_monitor() && d().mon != 0
+}
+fn app_on_this_mon(a: &App) -> bool {
+    let m = dock_mon().0 as isize;
+    a.wins.iter().any(|w| w.monitor == m)
+}
 fn build_items() {
+    let split = split_per_monitor();
+    let sec = split && d().mon != 0;
+    let my_mon = dock_mon().0 as isize;
     let st = d();
     st.items.clear();
     let l = apps::list();
     for (i, a) in l.iter().enumerate() {
+        let on_mon = a.wins.iter().any(|w| w.monitor == my_mon);
+        if sec {
+            if on_mon {
+                st.items.push(It::new(Kind::App, i as i32));
+            }
+            continue;
+        }
+        if split {
+            let show = if a.pinned || a.finder {
+                !(a.finder && !st.mostra_finder && !on_mon)
+            } else {
+                on_mon || (a.recent && a.wins.is_empty())
+            };
+            if show {
+                st.items.push(It::new(Kind::App, i as i32));
+            }
+            if a.finder && !leo() && st.mostra_launchpad {
+                st.items.push(It::new(Kind::Launchpad, -1));
+            }
+            continue;
+        }
         if !(a.finder && !st.mostra_finder && a.wins.is_empty()) {
             st.items.push(It::new(Kind::App, i as i32));
         }
@@ -721,7 +761,15 @@ fn build_items() {
     }
     // quem entrou e quem saiu desde a última vez
     let now0 = anim::now();
-    let cur: Vec<(String, bool)> = l.iter().map(|a| (a.id.clone(), a.mac)).collect();
+    let cur: Vec<(String, bool)> = st
+        .items
+        .iter()
+        .filter(|it| it.kind == Kind::App && it.app >= 0)
+        .map(|it| {
+            let a = &l[it.app as usize];
+            (a.id.clone(), a.mac)
+        })
+        .collect();
     if st.built_once && !st.dragging {
         for (id, _) in &cur {
             if !st.prev_apps.iter().any(|p| &p.0 == id) {
@@ -756,7 +804,7 @@ fn build_items() {
         st.items.insert(at, g);
     }
     // issue #49: os abertos que não estão no Dock ficam depois de uma divisória
-    if st.separa_abertos && !leo() {
+    if !sec && st.separa_abertos && !leo() {
         let mut tem_fixo = false;
         for k in 0..st.items.len() {
             if st.items[k].kind != Kind::App {
@@ -773,25 +821,30 @@ fn build_items() {
             break;
         }
     }
-    if st.mostra_sep || leo() {
-        st.items.push(It::new(Kind::Sep, -1));
-    }
-    if leo() {
-        st.items.push(It::new(Kind::Launchpad, -1)); // Leopard: a pasta Aplicativos à direita, como as Pilhas do 10.5
-    }
-    if shell::setting("dock_downloads", "1") != "0" {
-        st.items.push(It::new(Kind::Downloads, -1));
-    }
-    // as pastas do usuário (dock-pastas.txt), entre o Downloads e as minimizadas (issue #108)
-    for k in 0..folders().len() {
-        let mut fi = It::new(Kind::Folder, -1);
-        fi.folder = k as i32;
-        st.items.push(fi);
+    if !sec {
+        if st.mostra_sep || leo() {
+            st.items.push(It::new(Kind::Sep, -1));
+        }
+        if leo() {
+            st.items.push(It::new(Kind::Launchpad, -1)); // Leopard: a pasta Aplicativos à direita, como as Pilhas do 10.5
+        }
+        if shell::setting("dock_downloads", "1") != "0" {
+            st.items.push(It::new(Kind::Downloads, -1));
+        }
+        // as pastas do usuário (dock-pastas.txt), entre o Downloads e as minimizadas (issue #108)
+        for k in 0..folders().len() {
+            let mut fi = It::new(Kind::Folder, -1);
+            fi.folder = k as i32;
+            st.items.push(fi);
+        }
     }
     // minimizadas: as que continuam ficam na ordem; as novas entram no fim
     let mut mins: Vec<(HWND, i32)> = Vec::new();
     for (i, a) in l.iter().enumerate() {
         for w in &a.wins {
+            if split && w.monitor != my_mon {
+                continue;
+            }
             if w.minimized && !revelar::owns(w.hwnd) && genio::phase(w.hwnd) != 2 && !apps::is_hidden(w.hwnd) {
                 mins.push((w.hwnd, i as i32));
             }
@@ -800,6 +853,9 @@ fn build_items() {
     let now = anim::now();
     for (i, a) in l.iter().enumerate() {
         for w in &a.wins {
+            if split && w.monitor != my_mon {
+                continue;
+            }
             if genio::phase(w.hwnd) == 2 && !st.leave.contains_key(&(w.hwnd.0 as isize)) {
                 st.leave.insert(w.hwnd.0 as isize, (now, i as i32));
             }
@@ -821,6 +877,9 @@ fn build_items() {
     if st.min_no_icone {
         st.min_order.clear();
     }
+    if sec && !st.min_order.is_empty() && !st.items.is_empty() {
+        st.items.push(It::new(Kind::Sep, -1));
+    }
     for h in st.min_order.clone() {
         let ai = in_mins(h);
         let mut it = It::new(Kind::MinWin, if ai >= 0 { ai } else { st.leave.get(&(h.0 as isize)).map(|v| v.1).unwrap_or(-1) });
@@ -840,8 +899,10 @@ fn build_items() {
         }
         keep
     });
-    st.items.push(It::new(Kind::Trash, -1));
-    pedir_lixeira();
+    if !sec {
+        st.items.push(It::new(Kind::Trash, -1));
+        pedir_lixeira();
+    }
     fit_tile();
 }
 /// posições e tamanhos (com ampliação), centralizado na tela
@@ -1697,8 +1758,13 @@ fn badge_count(a: &App) -> i32 {
     if a.finder {
         return 0;
     }
+    let split = split_per_monitor();
+    let my_mon = dock_mon().0 as isize;
     let mut title = 0;
     for w in &a.wins {
+        if split && w.monitor != my_mon {
+            continue;
+        }
         let t: Vec<char> = w.title.chars().collect();
         if t.len() > 2 && t[0] == '(' {
             if let Some(e) = t.iter().position(|&c| c == ')') {
@@ -1907,8 +1973,8 @@ pub fn paint() {
 }
 fn paint_v() {
     let st = d();
-    if !st.icons.0.is_null() && st.desligado && st.foto.is_none() {
-        // Dock desligado (issue #179): tudo escondido, sem reserva na área de trabalho
+    if !st.icons.0.is_null() && (st.desligado || st.items.is_empty()) && st.foto.is_none() {
+        // Dock desligado (issue #179) ou secundário vazio no modo dividido: tudo escondido
         unsafe {
             for w in [st.icons, st.back, st.thumb_wnd] {
                 if !w.0.is_null() {
@@ -1916,6 +1982,8 @@ fn paint_v() {
                 }
             }
         }
+        st.win = RECT::default();
+        st.last_bg = rf(0.0, 0.0, 0.0, 0.0);
         return;
     }
     if (st.icons.0.is_null() && st.foto.is_none()) || st.fullscreen {
@@ -2237,8 +2305,18 @@ unsafe fn paint_on(rt: &ID2D1RenderTarget, k: f32, lbox: Option<LabelBox>) {
             }
             rt.SetTransform(&dock_t);
         }
-        // ponto de app aberto; o Finder, como no Mac, está sempre aberto
-        if it.kind == Kind::App && (!l[it.app as usize].wins.is_empty() || l[it.app as usize].finder) && shell::setting("indicadores", "1") == "1" {
+        // ponto de app aberto; o Finder, como no Mac, está sempre aberto (no modo dividido, só se tiver janela neste monitor)
+        let app_open = if it.kind == Kind::App {
+            let ap = &l[it.app as usize];
+            if split_per_monitor() {
+                app_on_this_mon(ap) || (ap.finder && !split_secondary())
+            } else {
+                !ap.wins.is_empty() || ap.finder
+            }
+        } else {
+            false
+        };
+        if app_open && shell::setting("indicadores", "1") == "1" {
             if leo {
                 // Leopard: a luz azul do app aberto, acesa no tampo junto da borda da frente
                 let lc = pt(it.cx, bg.bottom - tile * 0.13);
@@ -2759,9 +2837,12 @@ fn left_click(i: usize) {
                 refresh_all();
             }
             Kind::App => {
+                let split = split_per_monitor();
+                let my_mon = dock_mon().0 as isize;
                 let a = &mut apps::list()[it.app as usize];
+                let has_here = !split || a.wins.iter().any(|w| w.monitor == my_mon);
                 // PR #290: o ícone do Finder também agrupa o Explorador, mas ele não substitui uma janela do Finder
-                if a.finder && !a.wins.iter().any(|w| shell::class_name(w.hwnd) == "ArquivosJanela") {
+                if a.finder && !a.wins.iter().any(|w| (!split || w.monitor == my_mon) && shell::class_name(w.hwnd) == "ArquivosJanela") {
                     open_finder("");
                     ui::frame_clock(d().icons, WM_DOCKFRAME, true);
                     return;
@@ -2769,10 +2850,13 @@ fn left_click(i: usize) {
                 // o app já está na frente: o clique oculta (as janelas somem e voltam no próximo clique)
                 let fg = GetForegroundWindow();
                 let fg_dono = if fg.0.is_null() { HWND::default() } else { GetAncestor(fg, GA_ROOTOWNER) };
-                let mut front = a.wins.iter().any(|w| (w.hwnd == fg || w.hwnd == fg_dono) && !IsIconic(w.hwnd).as_bool());
+                let mut front = a.wins.iter().any(|w| (!split || w.monitor == my_mon) && (w.hwnd == fg || w.hwnd == fg_dono) && !IsIconic(w.hwnd).as_bool());
                 if !front && !fg.0.is_null() && !IsIconic(fg).as_bool() && !apps::is_shell_window(fg) && !a.wins.is_empty() {
-                    let id = a.id.clone();
-                    front = apps::of_window(if fg_dono.0.is_null() { fg } else { fg_dono }).is_some_and(|x| x.id == id);
+                    let fg_root = if fg_dono.0.is_null() { fg } else { fg_dono };
+                    if !split || apps::window_monitor(fg_root) == my_mon {
+                        let id = a.id.clone();
+                        front = apps::of_window(fg_root).is_some_and(|x| x.id == id);
+                    }
                 }
                 if !front && !a.wins.is_empty() && !(!fg.0.is_null() && IsIconic(fg).as_bool()) {
                     let c1 = if fg.0.is_null() { "-".into() } else { shell::class_name(fg) };
@@ -2780,13 +2864,17 @@ fn left_click(i: usize) {
                     log!("dock: clique em {} ativa (frente: {c1}, dona {c2}; {} janelas do app)", a.name, a.wins.len());
                 }
                 if front && shell::setting("dock_clique_oculta", "1") == "1" {
-                    apps::hide(a);
+                    if split && has_here {
+                        apps::hide_on_monitor(a, my_mon);
+                    } else {
+                        apps::hide(a);
+                    }
                     refresh_all();
                     return;
                 }
                 if d().min_no_icone && !a.wins.is_empty() {
-                    let any_shown = a.wins.iter().any(|w| !w.minimized && !apps::is_hidden(w.hwnd));
-                    if let Some(m) = a.wins.iter().find(|w| w.minimized && !apps::is_hidden(w.hwnd)).map(|w| w.hwnd) {
+                    let any_shown = a.wins.iter().any(|w| (!split || w.monitor == my_mon) && !w.minimized && !apps::is_hidden(w.hwnd));
+                    if let Some(m) = a.wins.iter().find(|w| (!split || w.monitor == my_mon) && w.minimized && !apps::is_hidden(w.hwnd)).map(|w| w.hwnd) {
                         if !any_shown && genio::restore(m, icon_slot_rect(&it)) {
                             refresh_all();
                             return;
@@ -2795,8 +2883,8 @@ fn left_click(i: usize) {
                 }
                 // issue #472: todas as janelas do app minimizadas (na direita do Dock): o clique no ícone do app traz a
                 // janela pelo gênio, saindo da miniatura dela, como o clique na própria miniatura (antes ela "pulava" na tela)
-                if !d().min_no_icone && !a.wins.is_empty() && !a.wins.iter().any(|w| !w.minimized && !apps::is_hidden(w.hwnd)) {
-                    let mins: Vec<HWND> = a.wins.iter().filter(|w| w.minimized).map(|w| w.hwnd).collect();
+                if !d().min_no_icone && !a.wins.is_empty() && !a.wins.iter().any(|w| (!split || w.monitor == my_mon) && !w.minimized && !apps::is_hidden(w.hwnd)) {
+                    let mins: Vec<HWND> = a.wins.iter().filter(|w| (!split || w.monitor == my_mon) && w.minimized).map(|w| w.hwnd).collect();
                     if let Some(mw) = d().items.iter().rev().find(|x| x.kind == Kind::MinWin && mins.contains(&x.win)).copied() {
                         let (sz, top) = (mw.size, d().bg.top + pad_top() + d().tile - mw.size);
                         let from = to_screen_rect(rf(mw.cx - sz / 2.0, top, mw.cx + sz / 2.0, top + sz));
@@ -2807,7 +2895,11 @@ fn left_click(i: usize) {
                         }
                     }
                 }
-                apps::activate(a);
+                if split && has_here {
+                    apps::activate_on_monitor(a, my_mon);
+                } else {
+                    apps::activate(a);
+                }
                 ui::frame_clock(d().icons, WM_DOCKFRAME, true);
             }
             Kind::Trash => open_finder("shell:RecycleBinFolder"),
@@ -3053,7 +3145,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let mut c = POINT::default();
                 let _ = GetCursorPos(&mut c);
                 let it = st.items[st.press as usize];
-                if ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && !apps::list()[it.app as usize].finder {
+                if !split_secondary() && ((c.x - st.press_pt.x).abs() + (c.y - st.press_pt.y).abs()) as f32 > 6.0 * k && it.kind == Kind::App && !apps::list()[it.app as usize].finder {
                     st.dragging = true;
                     ui::frame_clock(st.icons, WM_DOCKFRAME, true);
                 }
@@ -3229,8 +3321,10 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         }
         WM_TIMER if w.0 == TIMER_DISPLAYS => {
             if CUR.load(Ordering::Relaxed) == 0 {
-
                 sync_displays();
+                if split_per_monitor() && apps::refresh() {
+                    update();
+                }
             }
             return LRESULT(0);
         }
@@ -3284,7 +3378,7 @@ unsafe fn icons_proc_v(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             } else {
                 st.reveal = 1.0;
             }
-            if st.items.iter().any(|it| it.kind == Kind::MinWin && it.leaving && slot_factor(it) <= 0.001) {
+            if st.items.iter().any(|it| (it.kind == Kind::MinWin && it.leaving && slot_factor(it) <= 0.001) || (it.kind == Kind::Ghost && app_factor(it) <= 0.001)) {
                 build_items();
             }
             if st.hover >= 0 && !st.dragging && st.press < 0 && crate::previa::ligado() {
@@ -3470,6 +3564,7 @@ fn icons_changed_v() {
     }
 }
 pub fn reload_settings() {
+    sync_displays();
     each(reload_settings_v); // PR #355: em todos os Docks
 }
 fn reload_settings_v() {
@@ -3648,6 +3743,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         if !create_windows(hi) {
             return false;
         }
+        sync_displays();
         // PR #355: confere os monitores a cada meio segundo (Dock em todos: um Dock por monitor)
         SetTimer(st.icons, TIMER_DISPLAYS, 500, None);
     }

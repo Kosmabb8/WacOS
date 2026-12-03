@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Dwm::*;
+use comum::windows::Win32::Graphics::Gdi::{MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use comum::windows::Win32::Graphics::Imaging::*;
 use comum::windows::Win32::Storage::EnhancedStorage::*;
 use comum::windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
@@ -35,6 +36,7 @@ pub struct AppWin {
     pub hwnd: HWND,
     pub title: String,
     pub minimized: bool,
+    pub monitor: isize,
 }
 unsafe impl Send for AppWin {}
 #[derive(Clone, Default)]
@@ -73,10 +75,11 @@ struct St {
     finder_exe: String,
     hidden: HashMap<isize, u32>,
     oculta_genio: HWND,
+    win_mon: HashMap<isize, isize>,
 }
 static ST: Global<Option<St>> = Global::new(None);
 fn s() -> &'static mut St {
-    ST.get().get_or_insert_with(|| St { list: Vec::new(), recent: Vec::new(), ours: Vec::new(), finder_exe: String::new(), hidden: HashMap::new(), oculta_genio: HWND::default() })
+    ST.get().get_or_insert_with(|| St { list: Vec::new(), recent: Vec::new(), ours: Vec::new(), finder_exe: String::new(), hidden: HashMap::new(), oculta_genio: HWND::default(), win_mon: HashMap::new() })
 }
 /// ordem do Dock: Finder, fixos, abertos/recentes (só da thread da interface)
 pub fn list() -> &'static mut Vec<App> {
@@ -606,6 +609,54 @@ fn exe_de_um_app(exe_lower: &str) -> bool {
     c.insert(exe_lower.into(), um);
     um
 }
+/// HMONITOR of `h`, remembering its last non-minimized monitor so minimized windows stay on their screen.
+pub fn window_monitor(h: HWND) -> isize {
+    if h.0.is_null() {
+        return 0;
+    }
+    unsafe {
+        if !IsIconic(h).as_bool() {
+            let m = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+            if m != 0 {
+                s().win_mon.insert(h.0 as isize, m);
+            }
+            return m;
+        }
+        if let Some(&m) = s().win_mon.get(&(h.0 as isize)) {
+            if m != 0 {
+                return m;
+            }
+        }
+        let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(h, &mut wp).is_ok() {
+            let r = wp.rcNormalPosition;
+            if r.right > r.left && r.bottom > r.top {
+                let m = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST).0 as isize;
+                if m != 0 {
+                    s().win_mon.insert(h.0 as isize, m);
+                    return m;
+                }
+            }
+        }
+        MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize
+    }
+}
+/// Cheap check for `EVENT_OBJECT_LOCATIONCHANGE`: true if `h` is now on a different monitor than cached.
+pub fn window_monitor_changed(h: HWND) -> bool {
+    if h.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsIconic(h).as_bool() {
+            return false;
+        }
+        let Some(&prev) = s().win_mon.get(&(h.0 as isize)) else {
+            return false;
+        };
+        let cur = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+        cur != 0 && cur != prev
+    }
+}
 fn assinatura() -> String {
     let mut s_ = String::new();
     for a in list().iter() {
@@ -613,6 +664,7 @@ fn assinatura() -> String {
     }
     for a in list().iter() {
         for w_ in &a.wins {
+            s_ += &format!("@{:x}", w_.monitor);
             if w_.minimized {
                 s_ += &format!("m{}", w_.hwnd.0 as usize);
             }
@@ -688,9 +740,12 @@ pub fn refresh() -> bool {
         if !found.contains_key(&id) {
             order.push(id.clone());
         }
-        found.entry(id.clone()).or_default().push(AppWin { hwnd: h, title: shell::window_text(h), minimized: unsafe { IsIconic(h).as_bool() } });
+        let minimized = unsafe { IsIconic(h).as_bool() };
+        let monitor = window_monitor(h);
+        found.entry(id.clone()).or_default().push(AppWin { hwnd: h, title: shell::window_text(h), minimized, monitor });
         exe_of.insert(id, exe);
     }
+    s().win_mon.retain(|k, _| found.values().any(|ws| ws.iter().any(|w| w.hwnd.0 as isize == *k)));
     let before = assinatura();
     let (mut chrome_mudou, mut salvar_perfis) = (false, false);
     // PR #355: o ícone do perfil do Chrome (a janela traz o "Google Profile.ico")
@@ -1829,6 +1884,81 @@ pub fn activate(a: &mut App) {
         if let Some(w_) = a.wins.iter().find(|w_| !w_.minimized) {
             force_foreground(w_.hwnd);
         }
+    }
+}
+/// Activate/unhide/restore only the windows of `a` on monitor `mon` (falls back to `activate(a)` if none on `mon`).
+pub fn activate_on_monitor(a: &mut App, mon: isize) {
+    let ws: Vec<AppWin> = a.wins.iter().filter(|w_| w_.monitor == mon).cloned().collect();
+    if ws.is_empty() {
+        activate(a);
+        return;
+    }
+    unsafe {
+        let back: Vec<HWND> = ws.iter().filter(|w_| is_hidden(w_.hwnd)).map(|w_| w_.hwnd).collect();
+        if !back.is_empty() {
+            for h in back.iter().skip(1).rev() {
+                s().hidden.remove(&(h.0 as isize));
+                let _ = ShowWindowAsync(*h, SW_SHOWNOACTIVATE);
+            }
+            s().hidden.remove(&(back[0].0 as isize));
+            let de = crate::dock::app_icon_target(back[0]);
+            if de.right > de.left && genio::restore(back[0], de) {
+                log!("dock: {} volta pelo gênio ({} janelas)", a.name, back.len());
+                return;
+            }
+            let _ = ShowWindowAsync(back[0], SW_SHOWNOACTIVATE);
+            force_foreground(back[0]);
+            log!("dock: {} volta ({} janelas)", a.name, back.len());
+            return;
+        }
+        if !ws.iter().any(|w_| !w_.minimized) {
+            shell::restaurar(ws[0].hwnd);
+            force_foreground(ws[0].hwnd);
+            return;
+        }
+        for w_ in ws.iter().rev().filter(|w_| !w_.minimized) {
+            let _ = SetWindowPos(w_.hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+        if let Some(w_) = ws.iter().find(|w_| !w_.minimized) {
+            force_foreground(w_.hwnd);
+        }
+    }
+}
+/// Hide only the visible windows of `a` on monitor `mon`.
+pub fn hide_on_monitor(a: &mut App, mon: isize) {
+    unsafe {
+        let now = GetTickCount();
+        let mut hs = Vec::new();
+        for w_ in &a.wins {
+            if w_.monitor == mon && !w_.minimized && !IsIconic(w_.hwnd).as_bool() {
+                s().hidden.insert(w_.hwnd.0 as isize, now);
+                hs.push(w_.hwnd);
+            }
+        }
+        if hs.is_empty() {
+            return;
+        }
+        s().oculta_genio = HWND::default();
+        let mut z = GetTopWindow(None).unwrap_or_default();
+        while !z.0.is_null() && s().oculta_genio.0.is_null() {
+            if hs.contains(&z) {
+                s().oculta_genio = z;
+            }
+            z = GetWindow(z, GW_HWNDNEXT).unwrap_or_default();
+        }
+        for h in &hs {
+            let _ = ShowWindowAsync(*h, SW_MINIMIZE);
+        }
+        let mut all: Vec<HWND> = Vec::new();
+        unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+            (*(l.0 as *mut Vec<HWND>)).push(h);
+            TRUE
+        }
+        let _ = EnumWindows(Some(cb), LPARAM(&mut all as *mut _ as isize));
+        if let Some(n) = all.into_iter().find(|h| !hs.contains(h) && !IsIconic(*h).as_bool() && is_taskbar_window(*h) && window_monitor(*h) == mon) {
+            let _ = SetForegroundWindow(n);
+        }
+        log!("dock: {} oculto no monitor ({} janelas)", a.name, hs.len());
     }
 }
 /// a janela da frente que o clique no ícone do Dock está ocultando (vai pelo gênio)
