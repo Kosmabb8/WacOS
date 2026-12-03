@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use comum::windows::core::*;
 use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Dwm::*;
+use comum::windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -228,9 +229,22 @@ pub fn open(h: HWND, bar: HWND) {
         if ITEMS.lock().unwrap().iter().any(|i| i.h == h.0 as isize) {
             return; // já animando
         }
-        // a camada cobre a tela virtual inteira, logo abaixo do Dock (nada passa por cima dele)
-        let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-        let (cw, ch) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        // Keep the overlay on the window's monitor so it doesn't span mixed SDR/HDR displays.
+        let mon = MonitorFromRect(&vis, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut mr = if GetMonitorInfoW(mon, &mut mi).as_bool() {
+            mi.rcMonitor
+        } else {
+            let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+            RECT { left: vx, top: vy, right: vx + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: vy + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+        };
+        for other in ITEMS.lock().unwrap().iter() {
+            mr.left = mr.left.min(other.vis.left);
+            mr.top = mr.top.min(other.vis.top);
+            mr.right = mr.right.max(other.vis.right);
+            mr.bottom = mr.bottom.max(other.vis.bottom);
+        }
+        let (x, y, cw, ch) = (mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top);
         *ORG.lock().unwrap() = (x, y);
         let f = dock::fundo();
         let under = if !f.0.is_null() && IsWindowVisible(f).as_bool() { f } else { HWND_TOPMOST };
