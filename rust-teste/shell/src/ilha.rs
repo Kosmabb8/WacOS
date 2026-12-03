@@ -406,6 +406,7 @@ struct S {
     full_checado: u64,
     full_pendente: bool,
     s: ui::GpuSurface,
+    s_mask: ui::GpuSurface,
     on: bool,
     letra_on: bool,
     letra_t: String,
@@ -502,6 +503,7 @@ fn s() -> &'static mut S {
         full_checado: 0,
         full_pendente: false,
         s: ui::GpuSurface::default(),
+        s_mask: ui::GpuSurface::default(),
         on: false,
         letra_on: false,
         letra_t: String::new(),
@@ -1838,6 +1840,7 @@ fn update() {
             unsafe {
                 let _ = ShowWindow(st.wnd, SW_SHOWNOACTIVATE);
             }
+            vidro_segue();
         }
     }
     if st.shown && st.foto.is_none() {
@@ -6459,9 +6462,14 @@ fn set_region() {
         return;
     }
     let k = sc();
-    let p = shape_rect();
-    let m = if notch() && st.theme != Theme::Leopard { 1.0 } else { 4.0 };
-    let mut r = RECT { left: ((p.left - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 };
+    let mut r = if st.running && st.shown && !st.full && !(st.a.x < 0.05 && st.a.t == 0.0) {
+        // Keep full window region during spring animation so GDI never hard-clips glass or shadow mid-frame
+        RECT { left: 0, top: 0, right: (wmax() * k).ceil() as i32, bottom: (hmax() * k).ceil() as i32 }
+    } else {
+        let p = shape_rect();
+        let m = if notch() && st.theme != Theme::Leopard { 1.0 } else { 4.0 };
+        RECT { left: ((p.left - m) * k).floor() as i32, top: ((p.top - m).max(0.0) * k).floor() as i32, right: ((p.right + m) * k).ceil() as i32, bottom: ((p.bottom + m) * k).ceil() as i32 }
+    };
     if st.a.x < 0.05 && st.a.t == 0.0 {
         r = RECT::default(); // sumindo: o clique já passa
     }
@@ -6473,6 +6481,17 @@ fn set_region() {
         SetWindowRgn(st.wnd, CreateRectRgn(r.left, r.top, r.right, r.bottom), false);
     }
 }
+unsafe fn paint_mask_on(dc: &ID2D1DeviceContext) {
+    let st = s();
+    let alpha = st.a.x.clamp(0.0, 1.0);
+    if !usa_vidro() || alpha <= 0.005 {
+        return;
+    }
+    let p = shape_rect();
+    let Some(geo) = shape(p, st.rt.x.max(0.0), st.rb.x.max(0.0)) else { return };
+    let Ok(br) = dc.CreateSolidColorBrush(&col(1.0, 1.0, 1.0, alpha), None) else { return };
+    dc.FillGeometry(&geo, &br, None);
+}
 fn paint() {
     let st = s();
     if (st.wnd.0.is_null() && st.foto.is_none()) || !st.shown {
@@ -6482,15 +6501,47 @@ fn paint() {
     if let Some(fp) = st.foto {
         st.s.foto_pos = fp;
     }
-    let Some(dc) = ui::gpu_begin(&mut st.s, (wmax() * k).round() as i32, (hmax() * k).round() as i32, k) else { return };
+    let (wpx, hpx) = ((wmax() * k).round() as i32, (hmax() * k).round() as i32);
+    let masked = st.s.no_target && st.foto.is_none();
+    if masked {
+        if let Some(dc_m) = ui::gpu_begin(&mut st.s_mask, wpx, hpx, k) {
+            unsafe { paint_mask_on(&dc_m) };
+            ui::gpu_end_draw(&mut st.s_mask);
+        }
+    }
+    let Some(dc) = ui::gpu_begin(&mut st.s, wpx, hpx, k) else { return };
+    if masked && !vidro().swap_bound {
+        if let (Some(msw), Some(fsw)) = (st.s_mask.swap.as_ref(), st.s.swap.as_ref()) {
+            vidro().swap_bound = crate::backdrop::bind_masked_swapchains(st.wnd, msw, fsw);
+            if vidro().swap_bound {
+                crate::backdrop::set_glass_visible(st.wnd, usa_vidro());
+            } else {
+                // Automatic fallback to standard DirectComposition solid Island if masked interop is unsupported
+                ui::gpu_end_draw(&mut st.s);
+                vidro().ok = false;
+                st.s.no_target = false;
+                ui::gpu_free(&mut st.s);
+                ui::gpu_free(&mut st.s_mask);
+                crate::backdrop::detach(st.wnd);
+                log!("ilha: vidro mascarado indisponível, voltando ao fundo padrão");
+                paint();
+                return;
+            }
+        }
+    }
     if st.m.art_gen != st.art_gen_ui {
         st.art_gen_ui = st.m.art_gen;
         st.art = if st.m.art.is_empty() { None } else { ui::bitmap(&dc.cast().unwrap(), st.m.aw, st.m.ah, &st.m.art) };
     }
     unsafe { paint_on(&dc) };
-    ui::gpu_end(&mut st.s);
     set_region();
-    vidro_pinta();
+    if masked {
+        ui::gpu_end_draw(&mut st.s);
+        ui::gpu_present(&st.s_mask);
+        ui::gpu_present(&st.s);
+    } else {
+        ui::gpu_end(&mut st.s);
+    }
 }
 unsafe fn paint_on(dc: &ID2D1DeviceContext) {
     LUZ.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -6544,7 +6595,9 @@ unsafe fn paint_on(dc: &ID2D1DeviceContext) {
         fill = col(0.0, 0.0, 0.0, 1.0);
     }
     if usa_vidro() {
-        fill = col(0.0, 0.0, 0.0, 0.0); // issue #468: o vidro de baixo aparece
+        // Frosted blur comes from HostBackdropBrush masked by s_mask; draw the matte tint in-band on the same geo
+        let tint = if ui::dark() || notch() { col(0.08, 0.08, 0.09, 0.50) } else { col(0.10, 0.10, 0.11, 0.42) };
+        fill = crate::backdrop::adjust_tint(tint);
     }
     // o tema Claro: daqui para baixo, com o painel grande aberto, as cores passam pela tinta clara
     LUZ.store(visual_ilha() == 4 && st.mode == Mode::Open && ia().grande, std::sync::atomic::Ordering::Relaxed);
@@ -6683,8 +6736,10 @@ fn frame() {
             }
             st.shown = false;
             st.rgn = RECT::default();
-            vidro_segue();
+        } else {
+            set_region();
         }
+        vidro_segue();
         update_timers();
     }
 }
@@ -7878,18 +7933,15 @@ fn make_fonts() {
 unsafe extern "system" fn def_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     DefWindowProcW(h, m, w, l)
 }
-// ---- issue #468: o fundo de vidro da ilha (ilha_vidro=1), como no C++: uma janela de vidro logo abaixo da ilha, com o
-// formato dela (o entalhe: as quinas de cima ficam fora da tela), e o corpo preto vira transparente por cima
+// ---- issue #468: frosted glass backdrop (ilha_vidro=1) hosted inside the same HWND & WinRT Compositor
+// tree using D2D1Composite(DESTINATION_IN) masked by a DXGI flip-model swapchain (`st.s_mask`).
+// Both backdrop shape and foreground update purely via DXGI Present() at native refresh rate (zero per-frame WinRT commits).
 struct Vidro {
-    back: HWND,
     ok: bool,
     on: bool,
-    /// a região da janela de vidro (a mesma da ilha): sem ela, a janela inteira (o painel grande: ~970x650) pegava os
-    /// cliques e a rolagem do PC embaixo dela, pois WS_EX_TRANSPARENT sem WS_EX_LAYERED não deixa o clique passar
-    /// (issues #507 #516 #546, 02/12/2026)
-    rgn: Option<RECT>,
+    swap_bound: bool,
 }
-static VIDRO: Global<Vidro> = Global::new(Vidro { back: HWND(std::ptr::null_mut()), ok: false, on: false, rgn: None });
+static VIDRO: Global<Vidro> = Global::new(Vidro { ok: false, on: false, swap_bound: false });
 fn vidro() -> &'static mut Vidro {
     VIDRO.get()
 }
@@ -7897,59 +7949,35 @@ fn usa_vidro() -> bool {
     let v = vidro();
     v.on && v.ok && s().theme != Theme::Leopard && s().foto.is_none()
 }
-fn vidro_cria(hi: HINSTANCE) {
+fn vidro_cria() {
     let v = vidro();
-    if !v.back.0.is_null() {
+    if v.ok {
         return;
     }
-    unsafe {
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(def_proc), hInstance: hi, lpszClassName: w!("ShellIlhaFundo"), ..Default::default() });
-        v.back = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT, w!("ShellIlhaFundo"), w!(""), WS_POPUP, 0, 0, 10, 10, None, None, hi, None).unwrap_or_default();
+    let st = s();
+    if st.wnd.0.is_null() {
+        return;
     }
-    if !v.back.0.is_null() {
-        apps::ours().push(v.back);
-        v.ok = crate::backdrop::attach(v.back);
-        log!("ilha: fundo de vidro {}", if v.ok { "pronto" } else { "indisponível (fica o fundo preto)" });
+    v.ok = crate::backdrop::attach(st.wnd);
+    if v.ok {
+        st.s.no_target = true;
+        st.s_mask.hwnd = st.wnd;
+        st.s_mask.no_target = true;
+        crate::backdrop::set_glass_visible(st.wnd, usa_vidro());
+        log!("ilha: fundo de vidro integrado com mascara DXGI");
+    } else {
+        log!("ilha: fundo de vidro indisponível (fica o fundo preto)");
     }
 }
-/// a janela de vidro segue a da ilha (logo abaixo dela), ou some
+/// Sync glass visibility when settings/fullscreen state change (not called per frame during animation).
 fn vidro_segue() {
     let v = vidro();
-    if v.back.0.is_null() {
+    if !v.ok {
         return;
     }
     let st = s();
-    unsafe {
-        if v.rgn != Some(st.rgn) {
-            v.rgn = Some(st.rgn);
-            let g = st.rgn;
-            SetWindowRgn(v.back, CreateRectRgn(g.left, g.top, g.right, g.bottom), true);
-        }
-        if st.shown && usa_vidro() && IsWindowVisible(st.wnd).as_bool() {
-            let mut r = RECT::default();
-            let _ = GetWindowRect(st.wnd, &mut r);
-            let _ = SetWindowPos(v.back, st.wnd, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        } else {
-            let _ = ShowWindow(v.back, SW_HIDE);
-        }
-    }
-}
-/// o formato do vidro neste quadro, com a mesma transparência da ilha
-fn vidro_pinta() {
-    if !usa_vidro() {
-        return;
-    }
-    let st = s();
-    let k = sc();
-    let p = shape_rect();
-    let rad = st.rb.x.max(0.0).min((p.bottom - p.top) / 2.0).min((p.right - p.left) / 2.0);
-    // o entalhe é reto em cima: a peça começa acima da tela e as quinas de cima ficam de fora
-    let top = if notch() { p.top - rad - 2.0 } else { p.top };
-    let pc = crate::backdrop::Piece { r: rf(p.left * k, top * k, p.right * k, p.bottom * k), radius: rad * k, ..Default::default() };
-    let tint = if ui::dark() || notch() { col(0.08, 0.08, 0.09, 0.50) } else { col(0.10, 0.10, 0.11, 0.42) };
-    crate::backdrop::set_pieces(vidro().back, wmax() * k, hmax() * k, &[pc], tint, 12.0);
-    crate::backdrop::fade(vidro().back, st.a.x.clamp(0.0, 1.0), 1.0, 0.0, 0.0);
-    vidro_segue();
+    crate::backdrop::set_glass_visible(st.wnd, st.shown && !st.full && usa_vidro());
+    crate::backdrop::commit();
 }
 pub fn create(hi: HINSTANCE) -> bool {
     let st = s();
@@ -7985,9 +8013,7 @@ pub fn create(hi: HINSTANCE) -> bool {
         }
     }
     vidro().on = shell::setting("ilha_vidro", "0") == "1";
-    if vidro().on {
-        vidro_cria(hi);
-    }
+    vidro_cria();
     place();
     reload();
     unsafe { SetTimer(st.wnd, TM_OLA, 2500, None) }; // o "olá" depois que a mesa assenta (issue #8)
@@ -8001,11 +8027,6 @@ pub fn reload() {
     let was = st.on;
     st.on = shell::setting("ilha", "0") == "1";
     vidro().on = shell::setting("ilha_vidro", "0") == "1"; // issue #468
-    if vidro().on {
-        if let Ok(hi) = unsafe { comum::windows::Win32::System::LibraryLoader::GetModuleHandleW(None) } {
-            vidro_cria(hi.into());
-        }
-    }
     vidro_segue();
     st.letra_on = shell::setting("ilha_letra", "0") == "1"; // desligada até a pessoa pedir (a busca usa a internet)
     {
@@ -8193,12 +8214,15 @@ fn apply_full(on: bool) {
         st.prev = Mode::Hidden;
         st.open_on = false;
         st.hover_in = false;
+        st.peek_on = false;
+        st.hud_on = false;
         let z = size_of(Mode::Hidden);
         st.w = Spr { x: z.w, v: 0.0, t: z.w };
         st.h = Spr { x: z.h, v: 0.0, t: z.h };
         st.rt = Spr { x: z.rt, v: 0.0, t: z.rt };
         st.rb = Spr { x: z.rb, v: 0.0, t: z.rb };
         st.a = Spr::default();
+        vidro_segue();
     }
     update();
 }

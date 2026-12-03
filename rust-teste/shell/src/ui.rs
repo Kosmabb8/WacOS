@@ -392,6 +392,8 @@ pub struct GpuSurface {
     pub back: Option<ID2D1Bitmap1>,
     pub w: i32,
     pub h: i32,
+    /// When true, caller binds `swap` to its own WinRT Compositor target instead of creating a second DComp target.
+    pub no_target: bool,
     /// modo foto: onde a janela estaria (px de tela)
     pub foto_pos: (f32, f32),
 }
@@ -433,14 +435,16 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
                     return None;
                 }
             };
-            let target = g.dcomp.CreateTargetForHwnd(s.hwnd, true).ok()?;
-            let visual = g.dcomp.CreateVisual().ok()?;
-            let _ = visual.SetContent(&sw);
-            let _ = target.SetRoot(&visual);
-            let _ = g.dcomp.Commit();
+            if !s.no_target {
+                let target = g.dcomp.CreateTargetForHwnd(s.hwnd, true).ok()?;
+                let visual = g.dcomp.CreateVisual().ok()?;
+                let _ = visual.SetContent(&sw);
+                let _ = target.SetRoot(&visual);
+                let _ = g.dcomp.Commit();
+                s.target = Some(target);
+                s.visual = Some(visual);
+            }
             s.swap = Some(sw);
-            s.target = Some(target);
-            s.visual = Some(visual);
             s.w = w;
             s.h = h;
             bind_back(s, &g.dc);
@@ -467,6 +471,11 @@ pub fn gpu_begin(s: &mut GpuSurface, w: i32, h: i32, scale: f32) -> Option<ID2D1
 }
 /// EndDraw + Present (sem esperar a tela: o ritmo vem do FrameClock)
 pub fn gpu_end(s: &mut GpuSurface) {
+    gpu_end_draw(s);
+    gpu_present(s);
+}
+/// EndDraw without Present yet (allows presenting a paired backdrop mask + foreground swapchain back-to-back)
+pub fn gpu_end_draw(_s: &mut GpuSurface) {
     unsafe {
         if let Some(f) = foto() {
             f.dc.SetTransform(&mat::ident());
@@ -476,10 +485,18 @@ pub fn gpu_end(s: &mut GpuSurface) {
         if let Err(e) = g.dc.EndDraw(None, None) {
             log!("erro: EndDraw {:08X}", e.code().0 as u32);
         }
+        g.dc.SetTarget(None);
+    }
+}
+/// Present a swapchain whose EndDraw already completed
+pub fn gpu_present(s: &GpuSurface) {
+    unsafe {
+        if foto().is_some() {
+            return;
+        }
         if let Some(sw) = &s.swap {
             let _ = sw.Present(0, DXGI_PRESENT(0));
         }
-        g.dc.SetTarget(None);
     }
 }
 pub fn gpu_free(s: &mut GpuSurface) {

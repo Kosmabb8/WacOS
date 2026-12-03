@@ -154,15 +154,62 @@ fn sat_fx(src: IGraphicsEffectSource) -> Result<IGraphicsEffect> {
     let props = vec![(D2D1_SATURATION_PROP_SATURATION.0 as u32, PropertyValue::CreateSingle(VIBRANCE)?)];
     Ok(Fx { name: std::cell::RefCell::new(HSTRING::from("vibra")), id: CLSID_D2D1Saturation, src, props }.into())
 }
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct MaskCompFx {
+    s0: IGraphicsEffectSource,
+    s1: IGraphicsEffectSource,
+    mode: u32,
+}
+impl IGraphicsEffectSource_Impl for MaskCompFx_Impl {}
+impl IGraphicsEffect_Impl for MaskCompFx_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(HSTRING::from("mask_bg"))
+    }
+    fn SetName(&self, _: &HSTRING) -> Result<()> {
+        Ok(())
+    }
+}
+impl IGraphicsEffectD2D1Interop_Impl for MaskCompFx_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(CLSID_D2D1Composite)
+    }
+    fn GetNamedPropertyMapping(&self, _: &PCWSTR, _: *mut u32, _: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING) -> Result<()> {
+        Err(Error::from(E_INVALIDARG))
+    }
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+    fn GetProperty(&self, i: u32) -> Result<IPropertyValue> {
+        if i == 0 {
+            PropertyValue::CreateUInt32(self.mode)?.cast()
+        } else {
+            Err(Error::from(E_INVALIDARG))
+        }
+    }
+    fn GetSource(&self, i: u32) -> Result<IGraphicsEffectSource> {
+        match i {
+            0 => Ok(self.s0.clone()),
+            1 => Ok(self.s1.clone()),
+            _ => Err(Error::from(E_INVALIDARG)),
+        }
+    }
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(2)
+    }
+}
 // ---------------------------------------------------------------------------
 struct Entry {
     hwnd: HWND,
     target: Option<DesktopWindowTarget>,
+    outer: ContainerVisual,
     root: ContainerVisual,
     blur: SpriteVisual,
     tint: SpriteVisual,
     geo: CompositionRoundedRectangleGeometry,
     tint_brush: CompositionColorBrush,
+    swap_vis: Option<SpriteVisual>,
+    mask_vis: Option<SpriteVisual>,
+    mask_fx_brush: Option<CompositionEffectBrush>,
     liquid_built: bool,
     base_brush: Option<CompositionBrush>,
     host_brush: Option<CompositionBrush>,
@@ -174,6 +221,7 @@ struct Entry {
     w: f32,
     h: f32,
     radius: f32,
+    geo_off: (f32, f32),
     tint_in: Cor,
     has_set: bool,
     pieces: Vec<Piece>,
@@ -375,6 +423,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     let comp = st().comp.clone().ok_or(Error::from(E_FAIL))?;
     let (w, hgt, radius) = (e.w, e.h, e.radius);
     let dark = ui::dark();
+    e.geo.SetOffset(v2(e.geo_off.0, e.geo_off.1))?;
     e.geo.SetSize(v2(w, hgt))?;
     e.geo.SetCornerRadius(v2(radius, radius))?;
     let t = adjust_tint(e.tint_in);
@@ -586,6 +635,17 @@ pub fn reload() {
     // menus (barra de menus, Dock, Central): o vidro dos menus de contexto
     ctxmenu::set_glass(ctxmenu::Glass { liquid: s.liquid && !s.reduce, golden: s.golden, leopard: s.leopard, alpha: Some(menu_alpha) });
     for e in st().entries.values_mut() {
+        if let Some(fx) = &e.mask_fx_brush {
+            let bg_brush: Option<CompositionBrush> = if s.liquid && !s.reduce {
+                make_frost().ok().or_else(|| e.host_brush.as_ref().map(fundo_sequoia))
+            } else {
+                e.host_brush.as_ref().map(fundo_sequoia)
+            };
+            if let Some(bg) = bg_brush {
+                let _ = fx.SetSourceParameter(&HSTRING::from("bg"), &bg);
+            }
+            continue;
+        }
         if let Err(x) = apply(e) {
             log!("vidro: erro ao reaplicar ({:08X} {})", x.code().0 as u32, x.message());
         }
@@ -640,6 +700,8 @@ pub fn attach(h: HWND) -> bool {
         }
         let interop: ICompositorDesktopInterop = comp.cast()?;
         let target = unsafe { interop.CreateDesktopWindowTarget(h, false)? };
+        let outer = comp.CreateContainerVisual()?;
+        outer.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let root = comp.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let blur = comp.CreateSpriteVisual()?;
@@ -654,15 +716,20 @@ pub fn attach(h: HWND) -> bool {
         root.Children()?.InsertAtTop(&tint)?;
         let geo = comp.CreateRoundedRectangleGeometry()?;
         root.SetClip(&comp.CreateGeometricClipWithGeometry(&geo)?)?;
-        target.SetRoot(&root)?;
+        outer.Children()?.InsertAtTop(&root)?;
+        target.SetRoot(&outer)?;
         let e = Entry {
             hwnd: h,
             target: Some(target),
+            outer,
             root,
             blur,
             tint,
             geo,
             tint_brush,
+            swap_vis: None,
+            mask_vis: None,
+            mask_fx_brush: None,
             liquid_built: false,
             base_brush: None,
             host_brush: Some(host),
@@ -674,6 +741,7 @@ pub fn attach(h: HWND) -> bool {
             w: 0.0,
             h: 0.0,
             radius: 0.0,
+            geo_off: (0.0, 0.0),
             tint_in: col(0.0, 0.0, 0.0, 0.0),
             has_set: false,
             pieces: Vec::new(),
@@ -845,10 +913,11 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
         return;
     }
     e.pieces.clear();
-    let size_only = e.has_set && same_tint && e.radius == radius;
+    let size_only = e.has_set && same_tint && e.radius == radius && e.geo_off == (0.0, 0.0);
     e.w = w;
     e.h = hgt;
     e.radius = radius;
+    e.geo_off = (0.0, 0.0);
     e.tint_in = tint;
     e.has_set = true;
     if size_only && !liquid() {
@@ -856,6 +925,93 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
         return;
     }
     let _ = apply(e);
+}
+/// Bind a DXGI mask swapchain + foreground swapchain into one HWND & Compositor tree:
+/// `HostBackdropBrush` is masked by `mask_sw`'s alpha channel via D2D1Composite(DESTINATION_IN), so
+/// both the frosted backdrop shape and foreground update purely via DXGI flip-model Present() at native
+/// refresh rate with zero per-frame WinRT geometry commits.
+pub fn bind_masked_swapchains(
+    h: HWND,
+    mask_sw: &comum::windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+    fg_sw: &comum::windows::Win32::Graphics::Dxgi::IDXGISwapChain1,
+) -> bool {
+    let Some(e) = entry(h) else { return false };
+    let Some(comp) = st().comp.clone() else { return false };
+    let r = (|| -> Result<()> {
+        let ci: ICompositorInterop = comp.cast()?;
+        let mask_surf = unsafe { ci.CreateCompositionSurfaceForSwapChain(mask_sw)? };
+        let mask_sb = comp.CreateSurfaceBrushWithSurface(&mask_surf)?;
+        mask_sb.SetStretch(CompositionStretch::Fill)?;
+
+        let p0: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&HSTRING::from("bg"))?.cast()?;
+        let p1: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&HSTRING::from("mask"))?.cast()?;
+        let fx: IGraphicsEffect = MaskCompFx {
+            s0: p0,
+            s1: p1,
+            mode: D2D1_COMPOSITE_MODE_DESTINATION_IN.0 as u32,
+        }
+        .into();
+        let fac = comp.CreateEffectFactory(&fx)?;
+        let fx_brush = fac.CreateBrush()?;
+        let bg_brush: CompositionBrush = if liquid() {
+            make_frost().unwrap_or_else(|_| fundo_sequoia(e.host_brush.as_ref().unwrap()))
+        } else if let Some(host) = &e.host_brush {
+            fundo_sequoia(host)
+        } else {
+            comp.CreateHostBackdropBrush()?.cast()?
+        };
+        fx_brush.SetSourceParameter(&HSTRING::from("bg"), &bg_brush)?;
+        fx_brush.SetSourceParameter(&HSTRING::from("mask"), &mask_sb)?;
+
+        let fg_surf = unsafe { ci.CreateCompositionSurfaceForSwapChain(fg_sw)? };
+        let fg_sb = comp.CreateSurfaceBrushWithSurface(&fg_surf)?;
+        fg_sb.SetStretch(CompositionStretch::Fill)?;
+
+        // Hide the static e.geo-clipped root container; mask_vis replaces it with GPU-masked backdrop
+        e.root.SetIsVisible(false)?;
+        let kids = e.outer.Children()?;
+        if let Some(mv) = &e.mask_vis {
+            mv.SetBrush(&fx_brush)?;
+        } else {
+            let mv = comp.CreateSpriteVisual()?;
+            mv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+            mv.SetBrush(&fx_brush)?;
+            kids.InsertAtTop(&mv)?;
+            e.mask_vis = Some(mv);
+        }
+        e.mask_fx_brush = Some(fx_brush);
+        if let Some(sv) = &e.swap_vis {
+            sv.SetBrush(&fg_sb)?;
+        } else {
+            let sv = comp.CreateSpriteVisual()?;
+            sv.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+            sv.SetBrush(&fg_sb)?;
+            kids.InsertAtTop(&sv)?;
+            e.swap_vis = Some(sv);
+        }
+        let _ = comp.RequestCommitAsync();
+        Ok(())
+    })();
+    if let Err(err) = &r {
+        log!("vidro: masked swapchain falhou ({:08X} {})", err.code().0 as u32, err.message());
+    }
+    r.is_ok()
+}
+/// Show or hide the GPU-masked glass backdrop without touching the foreground swapchain visual.
+pub fn set_glass_visible(h: HWND, visible: bool) {
+    if let Some(e) = entry(h) {
+        if let Some(mv) = &e.mask_vis {
+            let _ = mv.SetIsVisible(visible);
+        } else {
+            let _ = e.root.SetIsVisible(visible);
+        }
+    }
+}
+/// Request an immediate WinRT Composition commit (standard Compositor does not expose IDCompositionDevice::Commit).
+pub fn commit() {
+    if let Some(comp) = st().comp.clone() {
+        let _ = comp.RequestCommitAsync();
+    }
 }
 /// várias peças de vidro soltas numa janela só (módulos da Central): cada uma com a tinta; o contorno é de quem desenha
 pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_frost: f32) {
@@ -876,6 +1032,7 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
     e.w = w;
     e.h = hgt;
     e.radius = 0.0;
+    e.geo_off = (0.0, 0.0);
     e.tint_in = col(0.0, 0.0, 0.0, 0.0);
     e.has_set = true;
     e.pieces = pieces.to_vec();
