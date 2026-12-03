@@ -8122,6 +8122,22 @@ pub fn reload() {
 /// cobrindo a tela inteira (pula as nossas, as escondidas, as transparentes ao clique e os avisos pequenos)
 fn full_on_primary() -> bool {
     unsafe {
+        // Any detected game running fullscreen/borderless on the primary monitor (or focused on it): hide Island!
+        if crate::jogo::em_tela_cheia_primario() {
+            return true;
+        }
+        if crate::jogo::na_frente() {
+            let fg = GetForegroundWindow();
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            let prim = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            if comum::windows::Win32::Graphics::Gdi::MonitorFromWindow(fg, comum::windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) == prim && GetMonitorInfoW(prim, &mut mi).as_bool() {
+                let mut r = RECT::default();
+                let m = mi.rcMonitor;
+                if GetWindowRect(fg, &mut r).is_ok() && r.right - r.left >= (m.right - m.left) - 16 && r.bottom - r.top >= (m.bottom - m.top) - 16 {
+                    return true;
+                }
+            }
+        }
         if let Ok(q) = SHQueryUserNotificationState() {
             if q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE {
                 return true;

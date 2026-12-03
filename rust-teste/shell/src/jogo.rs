@@ -17,7 +17,7 @@ use comum::*;
 
 use crate::revelar;
 use crate::ponteiro;
-use crate::{apps, backdrop, cantos, log, menubar, mesa, shell};
+use crate::{apps, backdrop, cantos, ilha, log, menubar, mesa, shell};
 
 /// lido também por outras threads (índice)
 static ON: AtomicBool = AtomicBool::new(false);
@@ -182,6 +182,7 @@ fn apply(on: bool) {
     cantos::pausar(on); // sem ler o ponteiro 20x/s
     ganchos(!on); // sem os avisos de posição
     eco(on);
+    ilha::set_fullscreen(false); // esconde/devolve a Ilha Dinâmica na hora ao entrar/sair de um jogo em tela cheia
     if !on {
         mesa::depois_do_jogo(); // a troca de tela que ficou para depois
     }
@@ -200,6 +201,7 @@ fn check(fg: HWND) {
         if frente != FRENTE.load(Ordering::Relaxed) {
             FRENTE.store(frente, Ordering::Relaxed);
             backdrop::reload();
+            ilha::set_fullscreen(false);
         }
         if has_window(st.pid) {
             st.gone = 0;
@@ -281,4 +283,41 @@ pub fn na_frente() -> bool {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     pid != 0 && pid == s().pid
+}
+/// o jogo detectado tem uma janela visível cobrindo o monitor principal (tela cheia ou borderless)
+pub fn em_tela_cheia_primario() -> bool {
+    if !ON.load(Ordering::Relaxed) {
+        return false;
+    }
+    let game_pid = s().pid;
+    if game_pid == 0 {
+        return false;
+    }
+    unsafe {
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(comum::windows::Win32::Graphics::Gdi::MonitorFromPoint(POINT::default(), comum::windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTOPRIMARY), &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        let mut st = (game_pid, m, false);
+        unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+            let st = &mut *(l.0 as *mut (u32, RECT, bool));
+            let mut p = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut p));
+            if p != st.0 || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                return TRUE;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_ok() {
+                // cobre o monitor principal (com pequena margem de 4 px para jogos borderless)
+                if r.left <= st.1.left + 4 && r.top <= st.1.top + 4 && r.right >= st.1.right - 4 && r.bottom >= st.1.bottom - 4 {
+                    st.2 = true;
+                    return FALSE;
+                }
+            }
+            TRUE
+        }
+        let _ = EnumWindows(Some(cb), LPARAM(&mut st as *mut _ as isize));
+        st.2
+    }
 }
