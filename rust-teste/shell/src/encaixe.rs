@@ -12,6 +12,7 @@ use comum::windows::Win32::Foundation::*;
 use comum::windows::Win32::Graphics::Dwm::*;
 use comum::windows::Win32::Graphics::Gdi::*;
 use comum::windows::Win32::System::Registry::*;
+use comum::windows::Win32::System::SystemInformation::GetTickCount;
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::WindowsAndMessaging::*;
 use comum::*;
@@ -33,10 +34,11 @@ struct S {
     fade_at: f64,
     before: HashMap<isize, RECT>,
     tiled: HashMap<isize, RECT>,
+    just_snapped: (isize, u32),
 }
 static SS: Global<Option<S>> = Global::new(None);
 fn s() -> &'static mut S {
-    SS.get().get_or_insert_with(|| S { ev: HWINEVENTHOOK::default(), prev: HWND::default(), timer: 0, drag: HWND::default(), start: RECT::default(), kind: 0, target: RECT::default(), alpha: 0, turned_off: false, win_before: true, fade_at: 0.0, before: HashMap::new(), tiled: HashMap::new() })
+    SS.get().get_or_insert_with(|| S { ev: HWINEVENTHOOK::default(), prev: HWND::default(), timer: 0, drag: HWND::default(), start: RECT::default(), kind: 0, target: RECT::default(), alpha: 0, turned_off: false, win_before: true, fade_at: 0.0, before: HashMap::new(), tiled: HashMap::new(), just_snapped: (0, 0) })
 }
 /// o interruptor do Windows ("Ajustar janelas")
 fn windows_snap_on() -> bool {
@@ -119,6 +121,32 @@ fn target(h: HWND, t: &mut RECT) -> i32 {
         let (left, right) = (m.left.max(wa.left) + edge, m.right.min(wa.right) - 1 - edge);
         let (top, bottom) = (m.top.max(wa.top) + edge, m.bottom.min(wa.bottom) - 1 - edge);
         let (mx, my) = (wa.left + (wa.right - wa.left) / 2, wa.top + (wa.bottom - wa.top) / 2);
+        let portrait = (wa.bottom - wa.top) > (wa.right - wa.left);
+        if portrait {
+            let third_x = (wa.right - wa.left) / 3;
+            let (left_side, right_side) = (c.x <= left, c.x >= right);
+            if c.y <= top {
+                if c.x > wa.left + third_x && c.x < wa.right - third_x {
+                    *t = wa;
+                    return 2;
+                }
+                *t = RECT { left: wa.left, top: wa.top, right: wa.right, bottom: my };
+                return 1;
+            }
+            if c.y >= bottom {
+                *t = RECT { left: wa.left, top: my, right: wa.right, bottom: wa.bottom };
+                return 1;
+            }
+            if left_side || right_side {
+                *t = if c.y < my {
+                    RECT { left: wa.left, top: wa.top, right: wa.right, bottom: my }
+                } else {
+                    RECT { left: wa.left, top: my, right: wa.right, bottom: wa.bottom }
+                };
+                return 1;
+            }
+            return 0;
+        }
         let (left_side, right_side) = (c.x <= left, c.x >= right);
         let (near_top, near_bottom) = (c.y <= top + corner, c.y >= bottom - corner);
         let left_corner = (left_side && (near_top || near_bottom)) || ((c.y <= top || c.y >= bottom) && c.x <= left + corner);
@@ -270,19 +298,38 @@ fn place(h: HWND, want: RECT) {
 fn lohi(lo: i32, hi: i32) -> usize {
     ((hi as u16 as u32) << 16 | lo as u16 as u32) as usize
 }
+/// True while `h` is being released on a snap zone or was just snapped (prevents `limites::on_move_end` from overriding the snap).
+pub fn snapping(h: HWND) -> bool {
+    if h.0.is_null() {
+        return false;
+    }
+    let st = s();
+    if st.just_snapped.0 == h.0 as isize && unsafe { GetTickCount() }.wrapping_sub(st.just_snapped.1) < 600 {
+        return true;
+    }
+    if st.drag == h {
+        let mut t = RECT::default();
+        return st.kind != 0 || target(h, &mut t) != 0;
+    }
+    false
+}
 /// manda a janela para o alvo (kind 1: retângulo visível t; 2: preencher)
 fn apply(h: HWND, kind: i32, t: RECT, start: RECT) {
     let st = s();
+    st.just_snapped = (h.0 as isize, unsafe { GetTickCount() });
     unsafe {
         if !GetPropW(h, w!("MacJanela")).is_invalid() {
-            // a DLL encaixa (bordas invisíveis, tamanho de antes, "ampliar" animado)
+            // a DLL encaixa (bordas invisíveis, tamanho de antes, "ampliar" animado); se não responder, encaixa direto
             let m = RegisterWindowMessageW(w!("MacJanelaEncaixar"));
-            if kind == 2 {
-                let _ = PostMessageW(h, m, WPARAM(0), LPARAM(0));
+            let mut applied = 0usize;
+            let (wp, lp) = if kind == 2 {
+                (WPARAM(0), LPARAM(0))
             } else {
-                let _ = PostMessageW(h, m, WPARAM(lohi(t.right, t.bottom)), LPARAM(lohi(t.left, t.top) as isize));
+                (WPARAM(lohi(t.right, t.bottom)), LPARAM(lohi(t.left, t.top) as isize))
+            };
+            if SendMessageTimeoutW(h, m, wp, lp, SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 120, Some(&mut applied)).0 != 0 && applied != 0 {
+                return;
             }
-            return;
         }
         st.before.entry(h.0 as isize).or_insert(start);
         place(h, t);
@@ -435,19 +482,68 @@ pub fn stop() {
         st.turned_off = false;
     }
 }
-/// Win+← / Win+→: metade esquerda/direita da tela do monitor da janela
+fn monitor_work(h: HWND) -> RECT {
+    unsafe {
+        let hm = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        let wa = crate::principal::work_area_for(hm);
+        if wa.right > wa.left && wa.bottom > wa.top {
+            return wa;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(hm, &mut mi);
+        mi.rcWork
+    }
+}
+/// Win+← / Win+→: metade esquerda/direita em tela horizontal, ou metade de cima/baixo em tela vertical
 pub fn half(h: HWND, right: bool) {
     unsafe {
         if h.0.is_null() || !IsWindow(h).as_bool() {
             return;
         }
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let a = mi.rcWork;
+        let a = monitor_work(h);
         let mut sr = RECT::default();
         let _ = GetWindowRect(h, &mut sr);
-        let cx = (a.left + a.right) / 2;
-        let t = if right { RECT { left: cx, top: a.top, right: a.right, bottom: a.bottom } } else { RECT { left: a.left, top: a.top, right: cx, bottom: a.bottom } };
+        let t = if (a.bottom - a.top) > (a.right - a.left) {
+            let my = (a.top + a.bottom) / 2;
+            if right {
+                RECT { left: a.left, top: my, right: a.right, bottom: a.bottom }
+            } else {
+                RECT { left: a.left, top: a.top, right: a.right, bottom: my }
+            }
+        } else {
+            let cx = (a.left + a.right) / 2;
+            if right {
+                RECT { left: cx, top: a.top, right: a.right, bottom: a.bottom }
+            } else {
+                RECT { left: a.left, top: a.top, right: cx, bottom: a.bottom }
+            }
+        };
         apply(h, 1, t, sr);
+    }
+}
+/// Win+↑ / Win+↓ on a portrait monitor: snaps to Top Half / Bottom Half first (then lets caller maximize/minimize).
+pub fn portrait_vertical(h: HWND, up: bool, ampliada: bool) -> bool {
+    unsafe {
+        if h.0.is_null() || !IsWindow(h).as_bool() || ampliada || IsZoomed(h).as_bool() {
+            return false;
+        }
+        let a = monitor_work(h);
+        if (a.bottom - a.top) <= (a.right - a.left) {
+            return false;
+        }
+        let my = (a.top + a.bottom) / 2;
+        let mut wr = RECT::default();
+        let vis = visible(h, &mut wr);
+        let target = if up {
+            RECT { left: a.left, top: a.top, right: a.right, bottom: my }
+        } else {
+            RECT { left: a.left, top: my, right: a.right, bottom: a.bottom }
+        };
+        let near = |u: i32, v: i32| (u - v).abs() <= 24;
+        if near(vis.left, target.left) && near(vis.top, target.top) && near(vis.right, target.right) && near(vis.bottom, target.bottom) {
+            return false; // already in that half -> fall through to maximize / minimize
+        }
+        apply(h, 1, target, wr);
+        true
     }
 }

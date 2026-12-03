@@ -170,7 +170,7 @@ fn clamp(h: HWND, na_hora: bool) {
     }
 }
 unsafe extern "system" fn on_move_end(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, child: i32, _: u32, _: u32) {
-    if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 {
+    if obj == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 && !crate::encaixe::snapping(h) {
         clamp(h, false);
     }
 }

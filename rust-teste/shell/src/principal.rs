@@ -1892,7 +1892,12 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, w_: WPARAM, l: LPARAM) -> LR
             // o "ampliar" do Mac (MacJanela.dll): ocupa a área de trabalho e mantém cantos e sombra
             let zoom = reg_msg("MacJanelaAmpliar");
             let ampliada = !GetPropW(fg, w!("MacJanelaAmpliada")).is_invalid();
-            if w_.0 == VK_UP.0 as usize {
+            let root = GetAncestor(fg, GA_ROOT);
+            let up = w_.0 == VK_UP.0 as usize;
+            if !root.0.is_null() && !apps::is_shell_window(root) && GetWindowLongW(root, GWL_STYLE) as u32 & WS_THICKFRAME.0 != 0 && encaixe::portrait_vertical(root, up, ampliada) {
+                return LRESULT(0);
+            }
+            if up {
                 if !ampliada {
                     let _ = PostMessageW(fg, zoom, WPARAM(0), LPARAM(0));
                 }
